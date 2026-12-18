@@ -142,6 +142,16 @@ if [[ $TOPO != External ]]; then
     fi
   done
 fi
+# Drains: the MCO skips them on single-node clusters. Elsewhere a PDB that
+# allows no disruption stalls the drain (the MCO retries without end and
+# alerts after 1h). KubeVirt's own per-VM budgets are excluded: it migrates
+# those VMs instead.
+PDB_ZERO=""
+if [[ $TOPO != External && $TOPO != SingleReplica ]]; then
+  if PDBS=$(oc_read get pdb -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.disruptionsAllowed} {.status.expectedPods}{"\n"}{end}'); then
+    PDB_ZERO=$(awk '$2 == "0" && $3 + 0 > 0 && $1 !~ /\/kubevirt-disruption-budget-/ {printf "%s ", $1}' <<<"$PDBS")
+  else rerr "PodDisruptionBudgets"; fi
+fi
 for s in 2 3; do
   [[ $TOPO == External ]] && break
   pool=$(step_pool "$s")
@@ -159,6 +169,13 @@ for s in 2 3; do
   [[ $bad -eq 1 ]] && { rerr "machine counts"; continue; }
   info "pools that receive this change: $affected($machines machines)"
   [[ $affected != "$pool " ]] && info "custom pools inherit $pool configuration: they roll out too"
+  if [[ $machines -gt 0 ]]; then
+    if [[ $TOPO == SingleReplica ]]; then
+      info "single-node: the MCO does not drain; the node reboots and every workload on it stops and restarts, the API and console included"
+    elif [[ -n $PDB_ZERO ]]; then
+      set_status "$s" RISK "PodDisruptionBudgets allow 0 disruptions now: ${PDB_ZERO}. A drain waits for each pod they cover (the MCO retries without end, alert after 1h). Scale them up or schedule a window."
+    fi
+  fi
   paused=$(pool_paused "$pool") || { rerr "pool $pool"; continue; }
   [[ $paused == true ]] && set_status "$s" BLOCK "pool $pool is paused: the change would not roll out"
 

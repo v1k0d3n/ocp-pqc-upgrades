@@ -118,7 +118,7 @@ fi
 hdr "Impact"
 case $STEP in
   1) say "Router pods for $INGRESS_CONTROLLER_NAME redeploy. Clients of edge and re-encrypt routes need TLS 1.3." ;;
-  2|3) say "Pools $POOLS_WITH_MACHINES: every node is drained and rebooted, one at a time." ;;
+  2|3) say "Pools $POOLS_WITH_MACHINES: every node is drained and rebooted, one at a time (single-node: rebooted without a drain; the whole cluster is down meanwhile)." ;;
   4) say "kube-apiserver, kube-controller-manager, kube-scheduler, openshift-apiserver, OAuth and etcd roll out."
      say "Every client of the API and OAuth needs TLS 1.3. On a single-node cluster the API is unavailable for periods." ;;
 esac

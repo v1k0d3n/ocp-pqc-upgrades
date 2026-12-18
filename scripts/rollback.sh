@@ -148,7 +148,7 @@ fi
 
 case $STEP in
   1) say "Router pods redeploy." ;;
-  2|3) say "Pools $POOLS roll out again: every node is drained and rebooted, one at a time." ;;
+  2|3) say "Pools $POOLS roll out again: every node is drained and rebooted, one at a time (single-node: rebooted without a drain; the whole cluster is down meanwhile)." ;;
   4) say "The control plane rolls out again." ;;
 esac
 confirm "rollback step $STEP"
