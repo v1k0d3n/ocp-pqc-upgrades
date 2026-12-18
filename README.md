@@ -264,10 +264,12 @@ Do Steps 2 and 3 first anyway: a kubelet without its own profile follows the
    `apply.sh 4` also writes it to `backups/<time>-step4/break-glass.txt`.
 
 4. Confirm SSH or console access to a control-plane node.
-5. Apply:
+5. Run the preflight. Read every `RISK` line under Step 4: it names each pool
+   that will reboot. Then apply:
 
    ```sh
-   scripts/apply.sh 4
+   scripts/apply.sh 4 --dry-run
+   scripts/apply.sh 4 --accept-risks
    ```
 
 ---

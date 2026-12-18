@@ -198,6 +198,21 @@ for p in $POOLS_WITH_MACHINES; do
 done
 KAS_REV_BEFORE=0
 if [[ $STEP == 4 ]]; then KAS_REV_BEFORE=$(kas_revision) || die "could not read the kube-apiserver revision"; fi
+# Step 4: pools with node files that follow the APIServer TLS profile are
+# re-rendered and rebooted. Record them so the wait covers each one.
+REBOOT_POOLS=""
+if [[ $STEP == 4 ]]; then
+  for p in $(all_pools) ; do
+    n=$(pool_machines "$p") || die "could not read pool $p"
+    [[ $n -gt 0 ]] || continue
+    f=$(pool_files_below_tls13 "$p") || die "could not read the rendered config of pool $p"
+    if [[ -n $f ]]; then
+      r=$(pool_rendered "$p") || die "could not read pool $p"
+      REBOOT_POOLS+="$p "; RENDERED_BEFORE+="$p=$r "
+    fi
+  done
+  [[ -n $REBOOT_POOLS ]] && say "Pools that will reboot: $REBOOT_POOLS"
+fi
 
 hdr "Apply"
 if ! apply_change ""; then
@@ -235,6 +250,15 @@ case $STEP in
     lim=$(( ${WAIT_CONTROL_PLANE_MIN:-$(( 90 + 20 * m_all ))} * 60 ))
     wait_until 1200 15 "kube-apiserver observes TLS 1.3" kas_observes VersionTLS13 || fail_out "kube-apiserver did not pick up the profile"
     wait_until "$lim" 30 "control-plane static pods on the new revision" static_pods_settled "$KAS_REV_BEFORE" || fail_out "control-plane rollout"
+    for p in $REBOOT_POOLS; do
+      prev=$(tr ' ' '\n' <<<"$RENDERED_BEFORE" | sed -n "s/^$p=//p")
+      wait_until 900 10 "new rendered config for pool $p" pool_rendered_changed "$p" "$prev" \
+        || fail_out "pool $p did not get a new rendered config"
+    done
+    if [[ -n $REBOOT_POOLS ]]; then
+      # shellcheck disable=SC2086
+      wait_until "$lim" 30 "pools $REBOOT_POOLS rebooted onto the new config" pools_settled $REBOOT_POOLS || fail_out "pool rollout"
+    fi
     STABLE_SINCE=0
     wait_until "$lim" 30 "cluster stable for 5 minutes" cluster_stable_for 300 || fail_out "cluster did not stabilize" ;;
 esac
