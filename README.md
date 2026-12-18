@@ -153,12 +153,23 @@ These **cannot** do TLS 1.3:
   TLS-inspecting proxies and firewalls, monitoring, backup and SIEM agents
 
 No cluster log records which TLS version a client used. Test from each
-client host instead. Success means that host is ready:
+client host instead. `OK` means that host's TLS library can do TLS 1.3:
 
 ```sh
-curl -sS -o /dev/null --tlsv1.3 https://<route-or-api-host>
+# API (works now: the cluster already offers TLS 1.3)
+echo | openssl s_client -connect "$(oc whoami --show-server | sed 's#^https://##')" -tls1_3 2>/dev/null \
+  | grep -q 'TLSv1\.3' && echo OK || echo FAIL
+
+# A route: replace the host
+echo | openssl s_client -connect app.apps.example.com:443 -tls1_3 2>/dev/null \
+  | grep -q 'TLSv1\.3' && echo OK || echo FAIL
 ```
 
+Do not use `curl --tlsv1.3` for this test: the macOS system curl rejects that
+option ("not built in"), although it negotiates TLS 1.3 by default.
+
+This tests the host's OpenSSL. An application with its own TLS stack
+(Java, .NET, Go, Node.js) must be checked against the list above.
 Upgrade or replace every client that fails before you continue.
 
 ---
