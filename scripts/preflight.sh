@@ -263,6 +263,23 @@ if [[ $TOPO != External ]]; then
       set_status 4 RISK "Step $s is not done: kubelets on pool $(step_pool "$s") follow the APIServer profile when theirs is unset, so Step 4 may reboot those nodes. Do Step $s first."
     fi
   done
+  # Any APIServer change makes the MCO regenerate every kubelet machine config
+  # (97/98/99-<pool>-generated-kubelet) from the APIServer TLS profile. A pool
+  # whose winning KubeletConfig pins Modern gets the same kubelet.conf, so the
+  # node sees no file change and does not reboot. Any other pool reboots.
+  info "the MCO re-renders kubelet configs on any APIServer change; only pools without a pinned kubelet profile reboot"
+  for p in $POOLS_ALL; do
+    n=$(pool_machines "$p") || { rerr "pool $p"; continue; }
+    [[ $n -gt 0 ]] || continue
+    ow=$(kubeletconfigs_in_pools "$p") || { rerr "KubeletConfigs of pool $p"; continue; }
+    pinned=0
+    for k in $ow; do
+      kt=$(profile_type_of kubeletconfig "$k") || { rerr "KubeletConfig $k"; continue 2; }
+      [[ $kt == Modern ]] && pinned=1
+    done
+    if [[ $pinned -eq 1 ]]; then pass "pool $p: kubelet profile pinned to Modern, no reboot expected from Step 4"
+    else set_status 4 RISK "pool $p ($n machines) has no kubelet profile of its own: its kubelets follow the APIServer, so Step 4 re-renders and reboots its nodes"; fi
+  done
   IDP=$(oc_read get oauth cluster -o jsonpath='{.spec.identityProviders[*].type}') || rerr "OAuth"
   info "identity providers (${IDP:-none}): not affected; the OAuth server's connections to them do not use the cluster TLS profile"
   if CPN=$(control_plane_node) && [[ -n $CPN ]]; then
