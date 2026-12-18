@@ -122,7 +122,7 @@ else
   [[ -n $EXISTS ]] || die "${OBJ[*]} not found"
   CUR=$(profile_of "${OBJ[@]}") || die "could not read ${OBJ[*]}"
   if [[ $CUR != "$PREV" ]]; then
-    ACTION=patch
+    ACTION="patch"
     say "${OBJ[0]} ${OBJ[1]}: tlsSecurityProfile ${CUR:-unset} -> ${PREV:-unset (removed)}"
   fi
 fi

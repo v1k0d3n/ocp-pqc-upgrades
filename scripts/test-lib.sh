@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2329  # file-wide: oc() is redefined per test and called through lib.sh
 # Offline tests for scripts/lib.sh decision logic. No cluster: `oc` is a
 # shell function returning canned output for each test. Runs in CI.
 
@@ -157,6 +158,8 @@ expect_rc  "static_pods_settled: no node statuses"         1 static_pods_settled
 # ------------------------------------------------------------ TLS classifier
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 printf '#!/bin/sh\nshift\nexec "$@"\n' > "$TMP/timeout"
+# Literal script text for the fake openssl.
+# shellcheck disable=SC2016
 printf '#!/bin/sh\nprintf "%%b" "$FAKE_OUT"\nexit ${FAKE_RC:-0}\n' > "$TMP/openssl"
 chmod +x "$TMP/timeout" "$TMP/openssl"
 classify() { PATH="$TMP:$PATH" FAKE_OUT=$1 FAKE_RC=${2:-0} sh -c "addr=x:443

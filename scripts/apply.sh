@@ -92,7 +92,7 @@ case $STEP in
   1) OBJ=(ingresscontroller "$INGRESS_CONTROLLER_NAME" -n openshift-ingress-operator) ;;
   4) OBJ=(apiserver cluster) ;;
   2|3)
-    if [[ -n $PATCH_KC ]]; then MODE=patch; KC=$PATCH_KC; else KC=tls13-prep-$(step_pool "$STEP"); fi
+    if [[ -n $PATCH_KC ]]; then MODE="patch"; KC=$PATCH_KC; else KC=tls13-prep-$(step_pool "$STEP"); fi
     POOLS=$(eval "echo \$PF_POOLS$STEP")
     OBJ=(kubeletconfig "$KC") ;;
 esac
@@ -169,8 +169,10 @@ mkdir -p "$BK" || die "cannot create $BK"
   printf 'BK_POOLS=%q\nBK_PREV_INGRESS_MIN=%q\nBK_PREV_KAS_MIN=%q\n' "$POOLS_WITH_MACHINES" "$PREV_INGRESS_MIN" "$PREV_KAS_MIN"
 } > "$BK/state.env" || die "cannot write $BK/state.env"
 # Prove the backup reads back exactly.
-( source "$BK/state.env" && [[ $BK_PREV_PROFILE == "$PREV_PROFILE" && $BK_CLUSTER_ID == "$CLUSTER_ID" ]] ) \
-  || die "backup does not read back correctly: $BK/state.env"
+# A separate shell reads it, so nothing in the file can change this script's state.
+READBACK=$(bash -c 'source "$1" && printf "%s|%s" "$BK_PREV_PROFILE" "$BK_CLUSTER_ID"' _ "$BK/state.env") \
+  || die "backup does not read back: $BK/state.env"
+[[ $READBACK == "$PREV_PROFILE|$CLUSTER_ID" ]] || die "backup does not read back correctly: $BK/state.env"
 [[ $OBJ_EXISTED -eq 1 ]] && oc get "${OBJ[@]}" -o yaml > "$BK/object-before.yaml" 2>/dev/null
 oc get mcp -o yaml > "$BK/machineconfigpools-before.yaml" 2>/dev/null
 oc get kubeletconfig -o yaml > "$BK/kubeletconfigs-before.yaml" 2>/dev/null

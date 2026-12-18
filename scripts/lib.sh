@@ -10,6 +10,8 @@ set -uo pipefail
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 FIELD_MANAGER=tls13-prep
 BACKUP_ROOT="$REPO_ROOT/backups"
+# Used by the scripts that source this file.
+# shellcheck disable=SC2034
 MODERN_JSON='{"type":"Modern","modern":{}}'
 
 say()  { printf '%s\n' "$*"; }

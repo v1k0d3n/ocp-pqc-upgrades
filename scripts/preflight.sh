@@ -27,9 +27,14 @@ rerr() { fail "could not read $*: no step may run on incomplete information"; }
 # Per-step results (bash 3.2: no associative arrays).
 # Final status: BLOCK if any block; else DONE/SKIP if recorded; else RISK if
 # any risk; else READY.
+# Read through eval in set_status/st and the PREFLIGHT_OUT writer.
+# shellcheck disable=SC2034
 B1="" B2="" B3="" B4=""      # block flag
+# shellcheck disable=SC2034
 K1="" K2="" K3="" K4=""      # risk flag
+# shellcheck disable=SC2034
 D1="" D2="" D3="" D4=""      # DONE or SKIP
+# shellcheck disable=SC2034
 R1="" R2="" R3="" R4=""      # reasons
 PATCH_KC2="" PATCH_KC3=""
 POOLS2="" POOLS3=""
@@ -111,7 +116,7 @@ else rerr "IngressController"; fi
 # ------------------------------------------------------------------ step 1
 hdr "Step 1: IngressController $INGRESS_CONTROLLER_NAME"
 IC=(ingresscontroller "$INGRESS_CONTROLLER_NAME" -n openshift-ingress-operator)
-if [[ -z $(st 1 | grep BLOCK) ]]; then
+if [[ $(st 1) != BLOCK ]]; then
   t=$(profile_type_of "${IC[@]}") || rerr "IngressController profile"
   m=$(ingress_min "$INGRESS_CONTROLLER_NAME") || rerr "IngressController status"
   info "current profile: ${t:-unset (follows APIServer)}; effective minimum: $m"
@@ -285,6 +290,8 @@ if [[ $TOPO != External ]]; then
   IDP=$(oc_read get oauth cluster -o jsonpath='{.spec.identityProviders[*].type}') || rerr "OAuth"
   info "identity providers (${IDP:-none}): not affected; the OAuth server's connections to them do not use the cluster TLS profile"
   if CPN=$(control_plane_node) && [[ -n $CPN ]]; then
+    # Single quotes on purpose: this script runs on the node, not here.
+    # shellcheck disable=SC2016
     NODE_FACTS=$(on_node "$CPN" '
       [ -s /etc/kubernetes/static-pod-resources/kube-apiserver-certs/secrets/node-kubeconfigs/localhost-recovery.kubeconfig ] && echo RECOVERY=yes || echo RECOVERY=no
       b=$(find /home/core/assets/backup -maxdepth 1 -name "snapshot_*.db" -mmin -1440 2>/dev/null | head -1)
