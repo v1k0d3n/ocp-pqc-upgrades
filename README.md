@@ -68,8 +68,8 @@ node crypto policy, FIPS mode.
 ### P1. Get the repository
 
 ```sh
-git clone https://github.com/v1k0d3n/openshift-upgrade-tls-1.3.git
-cd openshift-upgrade-tls-1.3
+git clone https://github.com/v1k0d3n/ocp-pqc-upgrades.git
+cd ocp-pqc-upgrades
 ```
 
 ### P2. Set your values
