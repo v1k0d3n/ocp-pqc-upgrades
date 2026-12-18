@@ -48,7 +48,7 @@ echo "node $(openssl version | awk '{print $1, $2}')"
 printf '%-24s %-5s %-11s %-20s %s\n' ENDPOINT STEP TLS1.2 HYBRID RESULT
 for t in $TARGETS; do
   name=${t%%=*}; rest=${t#*=}; addr=${rest%=*}; step=${rest##*=}
-  CLASSIFY
+  classify
   hy=-
   if [ $PQ = 1 ] && [ $c != unreachable ]; then
     for g in X25519MLKEM768 SecP256r1MLKEM768 SecP384r1MLKEM1024; do
@@ -65,7 +65,12 @@ for t in $TARGETS; do
 done
 echo VERIFY-END
 EOF
-REMOTE=${REMOTE/CLASSIFY/$TLS12_CLASSIFY}
+# Prepend the shared classifier as a function. No ${var/pat/rep}: bash 5.2+
+# expands "&" in the replacement, which corrupts the 2>&1 and && in it.
+REMOTE="classify() {
+$TLS12_CLASSIFY
+}
+$REMOTE"
 
 say "Testing from ${NODE#node/} (about a minute)..."
 OUT=$(on_node "$NODE" "TARGETS='$TARGETS'

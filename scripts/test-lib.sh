@@ -129,6 +129,13 @@ expect_out "classify: connection refused"      unreachable classify 'connect:err
 expect_out "classify: timeout"                 unreachable classify '' 124
 expect_out "classify: connection reset"        unknown     classify 'write:errno=104 Connection reset by peer\nNew, (NONE), Cipher is (NONE)\n' 1
 expect_out "classify: no output"               unknown     classify '' 1
+# The same snippet wrapped as a function, as verify.sh sends it to the node.
+classify_fn() { PATH="$TMP:$PATH" FAKE_OUT=$1 FAKE_RC=${2:-0} sh -c "classify() {
+$TLS12_CLASSIFY
+}
+addr=x:443; classify; echo \$c"; }
+expect_out "classify as function: accepted"    accepted    classify_fn 'New, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256\n'
+expect_out "classify as function: rejected"    rejected    classify_fn 'tlsv1 alert protocol version\nNew, (NONE), Cipher is (NONE)\n' 1
 
 # ------------------------------------------------------------ latest_backup
 BACKUP_ROOT=$TMP/backups
