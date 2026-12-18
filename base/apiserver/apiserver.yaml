@@ -1,0 +1,12 @@
+# Partial object. Apply with --server-side so only this field is set.
+# Propagates to: kube-apiserver, kube-controller-manager, kube-scheduler,
+# openshift-apiserver, oauth-apiserver, oauth-server, etcd,
+# machine-config-operator, machine-config-server.
+apiVersion: config.openshift.io/v1
+kind: APIServer
+metadata:
+  name: cluster
+spec:
+  tlsSecurityProfile:
+    type: Modern
+    modern: {}

@@ -1,0 +1,14 @@
+# One KubeletConfig per MachineConfigPool. The pool name is substituted
+# into metadata.name and the selector key by the step that uses this.
+apiVersion: machineconfiguration.openshift.io/v1
+kind: KubeletConfig
+metadata:
+  name: tls13-prep-POOL
+spec:
+  machineConfigPoolSelector:
+    matchExpressions:
+      - key: pools.operator.machineconfiguration.openshift.io/POOL
+        operator: Exists
+  tlsSecurityProfile:
+    type: Modern
+    modern: {}

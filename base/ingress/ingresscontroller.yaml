@@ -1,0 +1,11 @@
+# Partial object. Apply with --server-side so only this field is set;
+# every other field of your IngressController stays as it is.
+apiVersion: operator.openshift.io/v1
+kind: IngressController
+metadata:
+  name: INGRESS_CONTROLLER_NAME
+  namespace: openshift-ingress-operator
+spec:
+  tlsSecurityProfile:
+    type: Modern
+    modern: {}

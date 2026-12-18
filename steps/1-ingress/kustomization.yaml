@@ -1,0 +1,16 @@
+# Step 1: IngressController -> TLS 1.3 only (Modern profile).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../params
+  - ../../base/ingress
+replacements:
+  - source:
+      kind: ConfigMap
+      name: tls13-prep-params
+      fieldPath: data.INGRESS_CONTROLLER_NAME
+    targets:
+      - select:
+          kind: IngressController
+        fieldPaths:
+          - metadata.name

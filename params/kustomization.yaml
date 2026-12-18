@@ -1,0 +1,12 @@
+# Loads params.env so the steps can substitute your values.
+# The ConfigMap is marked local-config: kustomize never sends it to the cluster.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+generatorOptions:
+  disableNameSuffixHash: true
+  annotations:
+    config.kubernetes.io/local-config: "true"
+configMapGenerator:
+  - name: tls13-prep-params
+    envs:
+      - params.env

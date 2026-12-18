@@ -1,0 +1,27 @@
+# Step 2: kubelet on compute nodes -> TLS 1.3 only (Modern profile).
+# Pool name comes from WORKER_POOL in params/params.env.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../params
+  - ../../base/kubelet
+replacements:
+  - source:
+      kind: ConfigMap
+      name: tls13-prep-params
+      fieldPath: data.WORKER_POOL
+    targets:
+      - select:
+          kind: KubeletConfig
+        fieldPaths:
+          - metadata.name
+        options:
+          delimiter: "-"
+          index: 2
+      - select:
+          kind: KubeletConfig
+        fieldPaths:
+          - spec.machineConfigPoolSelector.matchExpressions.0.key
+        options:
+          delimiter: "/"
+          index: 1

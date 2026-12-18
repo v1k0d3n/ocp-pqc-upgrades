@@ -1,0 +1,9 @@
+# Local-only list of your own lab terms for scripts/check-public-safe.sh.
+.public-safe-denylist
+# Never commit cluster credentials.
+kubeconfig*
+*.kubeconfig
+pull-secret*
+*.pem
+*.key
+.DS_Store

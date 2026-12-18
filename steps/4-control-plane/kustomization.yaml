@@ -1,0 +1,5 @@
+# Step 4: control plane (APIServer) -> TLS 1.3 only (Modern profile).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base/apiserver
