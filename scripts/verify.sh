@@ -1,67 +1,81 @@
 #!/usr/bin/env bash
-# Tests real TLS handshakes against each hardened surface.
-# Runs openssl inside one debug pod on a control-plane node (the node's own
-# OpenSSL, so no image is pulled besides the standard debug image).
-# Changes nothing on the cluster.
+# Tests real TLS handshakes against each surface this repository changes.
+# Runs openssl inside one debug pod on a control-plane node, using the
+# node's own OpenSSL. Changes nothing on the cluster.
 #
 # For each endpoint:
-#   TLS1.2  accepted / rejected   (rejected is the goal)
-#   HYBRID  the post-quantum hybrid group negotiated over TLS 1.3, or "-"
+#   TLS1.2  accepted | rejected | unreachable | unknown   (rejected is the goal)
+#   HYBRID  post-quantum hybrid group negotiated over TLS 1.3, or "-"
 #
-# Usage: scripts/verify.sh
+# Exit code: 0 = every endpoint answered and rejected TLS 1.2,
+#            1 = otherwise (accepted, unknown, unreachable, or no results).
 
-set -uo pipefail
-command -v oc >/dev/null || { echo "oc not found in PATH."; exit 2; }
+# shellcheck source=scripts/lib.sh
+source "$(dirname "$0")/lib.sh"
+require_oc
+load_params
 
-NODE=$(oc get nodes -l node-role.kubernetes.io/control-plane -o name 2>/dev/null | head -1)
-TOPO=$(oc get infrastructure cluster -o jsonpath='{.status.controlPlaneTopology}')
-[[ -z $NODE ]] && NODE=$(oc get nodes -o name | head -1)
-IP=$(oc get "$NODE" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' | awk '{print $1}')
+TOPO=$(oc_read get infrastructure cluster -o jsonpath='{.status.controlPlaneTopology}') || die "could not read infrastructure"
+NODE=$(control_plane_node) || die "could not read nodes"
+[[ -n $NODE ]] || { NODE=$(oc_read get nodes -o name | head -1) || die "could not read nodes"; }
+[[ -n $NODE ]] || die "no node to test from"
 
-API=$(oc get infrastructure cluster -o jsonpath='{.status.apiServerInternalURI}' | sed 's#^https://##')
-INGRESS_HOST=$(oc get route canary -n openshift-ingress-canary -o jsonpath='{.spec.host}' 2>/dev/null)
-[[ -z $INGRESS_HOST ]] && INGRESS_HOST=$(oc get route console -n openshift-console -o jsonpath='{.spec.host}' 2>/dev/null)
-OAUTH_HOST=$(oc get route oauth-openshift -n openshift-authentication -o jsonpath='{.spec.host}' 2>/dev/null)
+API=$(oc_read get infrastructure cluster -o jsonpath='{.status.apiServerInternalURI}') || die "could not read infrastructure"
+API=${API#https://}
+INGRESS_HOST=$(route_host openshift-ingress-canary canary) || INGRESS_HOST=""
+[[ -z $INGRESS_HOST ]] && { INGRESS_HOST=$(route_host openshift-console console) || INGRESS_HOST=""; }
+OAUTH_HOST=$(route_host openshift-authentication oauth-openshift) || OAUTH_HOST=""
 
-TARGETS="api=$API"
-[[ -n $INGRESS_HOST ]] && TARGETS+=" ingress=$INGRESS_HOST:443"
-[[ -n $OAUTH_HOST ]] && TARGETS+=" oauth=$OAUTH_HOST:443"
-TARGETS+=" kubelet=$IP:10250"
+# name=address=step
+TARGETS=""
+[[ -n $INGRESS_HOST ]] && TARGETS+=" ingress=$INGRESS_HOST:443=1"
+WN=$(pool_node "$WORKER_POOL") || WN=""
+[[ -n $WN ]] && { WIP=$(node_ip "$WN") || WIP=""; [[ -n $WIP ]] && TARGETS+=" kubelet-$WORKER_POOL=$WIP:10250=2"; }
 if [[ $TOPO != External ]]; then
-  TARGETS+=" etcd=$IP:2379 kube-controller-manager=$IP:10257 kube-scheduler=$IP:10259"
+  CN=$(pool_node "$CONTROL_PLANE_POOL") || CN=""
+  [[ -z $CN ]] && CN=$NODE
+  CIP=$(node_ip "$CN") || die "could not read control-plane node address"
+  TARGETS+=" kubelet-$CONTROL_PLANE_POOL=$CIP:10250=3 api=$API=4"
+  [[ -n $OAUTH_HOST ]] && TARGETS+=" oauth=$OAUTH_HOST:443=4"
+  TARGETS+=" etcd=$CIP:2379=4 kube-controller-manager=$CIP:10257=4 kube-scheduler=$CIP:10259=4"
 fi
 
-# Runs on the node. $TARGETS is expanded here; \$ escapes run on the node.
-REMOTE=$(cat <<EOF
-v=\$(openssl version | awk '{print \$2}')
-case \$v in 3.[5-9]*|[4-9]*) PQ=1 ;; *) PQ=0 ;; esac
-echo "node OpenSSL \$v"
-[ \$PQ = 1 ] || echo "node OpenSSL < 3.5: hybrid group cannot be tested from this node"
-printf '%-24s %-9s %-22s %s\n' ENDPOINT TLS1.2 HYBRID RESULT
+read -r -d '' REMOTE <<'EOF'
+PQ=0
+openssl list -kem-algorithms 2>/dev/null | grep -qi mlkem && PQ=1
+echo "node $(openssl version | awk '{print $1, $2}')"
+[ $PQ = 1 ] || echo "node OpenSSL has no ML-KEM: hybrid groups are not tested"
+printf '%-24s %-5s %-11s %-20s %s\n' ENDPOINT STEP TLS1.2 HYBRID RESULT
 for t in $TARGETS; do
-  name=\${t%%=*}; addr=\${t#*=}
-  o12=\$(timeout 10 openssl s_client -connect "\$addr" -tls1_2 </dev/null 2>&1)
-  if echo "\$o12" | grep -qE 'refused|resolve|timed out|No route' || [ -z "\$o12" ]; then
-    printf '%-24s %-9s %-22s %s\n' "\$name" - - UNREACHABLE; continue
-  fi
-  if echo "\$o12" | grep -q 'Cipher is ' && ! echo "\$o12" | grep -q 'Cipher is (NONE)'; then t12=accepted; else t12=rejected; fi
+  name=${t%%=*}; rest=${t#*=}; addr=${rest%=*}; step=${rest##*=}
+  CLASSIFY
   hy=-
-  if [ \$PQ = 1 ]; then
+  if [ $PQ = 1 ] && [ $c != unreachable ]; then
     for g in X25519MLKEM768 SecP256r1MLKEM768 SecP384r1MLKEM1024; do
-      if timeout 10 openssl s_client -connect "\$addr" -tls1_3 -groups \$g </dev/null 2>&1 | grep -q "Negotiated TLS1.3 group: \$g"; then hy=\$g; break; fi
+      if timeout 10 openssl s_client -connect "$addr" -tls1_3 -groups $g </dev/null 2>&1 | grep -q "Negotiated TLS1.3 group: $g"; then hy=$g; break; fi
     done
   fi
-  if [ \$t12 = rejected ] && [ \$hy != - ]; then r="READY (TLS 1.3 only, PQ hybrid)"
-  elif [ \$t12 = rejected ]; then r="TLS 1.3 only, no PQ hybrid yet (needs platform update)"
-  elif [ \$hy != - ]; then r="ACTION: PQ hybrid offered but TLS 1.2 still accepted"
-  else r="ACTION: TLS 1.2 accepted, no PQ hybrid"; fi
-  printf '%-24s %-9s %-22s %s\n' "\$name" "\$t12" "\$hy" "\$r"
+  case $c in
+    rejected) if [ $hy != - ]; then r="READY (TLS 1.3 only, PQ hybrid)"; else r="TLS 1.3 only, no PQ hybrid yet"; fi ;;
+    accepted) r="ACTION: TLS 1.2 still accepted" ;;
+    unreachable) r="UNREACHABLE" ;;
+    *) r="UNKNOWN: unexpected handshake result" ;;
+  esac
+  printf '%-24s %-5s %-11s %-20s %s\n' "$name" "$step" "$c" "$hy" "$r"
 done
+echo VERIFY-END
 EOF
-)
+REMOTE=${REMOTE/CLASSIFY/$TLS12_CLASSIFY}
 
-echo "Testing from ${NODE#node/} (takes about a minute)..."
-oc debug "$NODE" -q -- chroot /host bash -c "$REMOTE" 2>&1 | grep -v -E '^(Starting|Removing|To use host binaries)'
-echo
-echo "Covers the surfaces this repository changes. For every other endpoint"
-echo "(operators, passthrough routes, workloads) use the crypto dashboard live scan."
+say "Testing from ${NODE#node/} (about a minute)..."
+OUT=$(on_node "$NODE" "TARGETS='$TARGETS'
+$REMOTE")
+say "${OUT/VERIFY-END/}"
+say "Covers the surfaces this repository changes. For every other endpoint"
+say "(operators, passthrough routes, workloads) use the crypto dashboard live scan."
+
+grep -q '^VERIFY-END$' <<<"$OUT" || { say "ERROR: the test did not run to completion"; exit 1; }
+ROWS=$(grep -E '^[a-z][-a-z0-9]* +[0-9/]+ +(accepted|rejected|unreachable|unknown) ' <<<"$OUT")
+[[ -n $ROWS ]] || { say "ERROR: no results"; exit 1; }
+if grep -q -E ' (accepted|unreachable|unknown) ' <<<"$ROWS"; then exit 1; fi
+exit 0

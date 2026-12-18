@@ -1,128 +1,303 @@
 #!/usr/bin/env bash
-# Read-only checks before changing any TLS profile.
-# Changes nothing on the cluster. Run from the repository root.
+# Read-only checks before any change. Changes nothing on the cluster.
 #
+# Prints a status for every step:
+#   READY  safe to run with scripts/apply.sh <step>
+#   DONE   already applied
+#   SKIP   nothing to do (for example, a pool with no machines)
+#   RISK   runs only with: scripts/apply.sh <step> --accept-risks
+#          after you have checked every RISK line for that step
+#   BLOCK  will not run; the reason says what to do
+#
+# Any failed read is a FAIL: no step may run on incomplete information.
 # Exit code: 0 = no FAIL, 1 = at least one FAIL.
-# BLOCK lines name a step to replace with README 'Existing KubeletConfig'.
+# With PREFLIGHT_OUT=<file>, also writes the results for apply.sh.
 
-set -uo pipefail
+# shellcheck source=scripts/lib.sh
+source "$(dirname "$0")/lib.sh"
+cd "$REPO_ROOT" || exit 2
 
 FAIL=0
 pass() { printf '  PASS  %s\n' "$*"; }
+info() { printf '  ----  %s\n' "$*"; }
 warn() { printf '  WARN  %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAIL=1; }
-info() { printf '  ----  %s\n' "$*"; }
-BLOCKED=""
-block() { printf '  BLOCK %s\n' "$*"; BLOCKED+="$1 "; }
-hdr()  { printf '\n== %s ==\n' "$*"; }
+rerr() { fail "could not read $*: no step may run on incomplete information"; }
 
-param() { sed -n "s/^$1=//p" params/params.env | tail -1; }
+# Per-step results (bash 3.2: no associative arrays).
+# Final status: BLOCK if any block; else DONE/SKIP if recorded; else RISK if
+# any risk; else READY.
+B1="" B2="" B3="" B4=""      # block flag
+K1="" K2="" K3="" K4=""      # risk flag
+D1="" D2="" D3="" D4=""      # DONE or SKIP
+R1="" R2="" R3="" R4=""      # reasons
+PATCH_KC2="" PATCH_KC3=""
+POOLS2="" POOLS3=""
+set_status() { # <step> <BLOCK|RISK|DONE|SKIP> <reason>
+  case $2 in
+    BLOCK) eval "B$1=1" ;;
+    RISK)  eval "K$1=1" ;;
+    DONE|SKIP) eval "D$1=$2" ;;
+  esac
+  [[ -n ${3:-} ]] && eval "R$1=\"\${R$1}\${R$1:+ | }$2: \$3\""
+  printf '  %-5s Step %s: %s\n' "$2" "$1" "${3:-}"
+}
+st() {
+  local b k d
+  b=$(eval "echo \$B$1"); k=$(eval "echo \$K$1"); d=$(eval "echo \$D$1")
+  if [[ -n $b ]]; then echo BLOCK
+  elif [[ -n $d ]]; then echo "$d"
+  elif [[ -n $k ]]; then echo RISK
+  else echo READY; fi
+}
 
-[[ -f params/params.env ]] || { echo "Run from the repository root."; exit 2; }
-command -v oc >/dev/null || { echo "oc not found in PATH."; exit 2; }
-
-INGRESS=$(param INGRESS_CONTROLLER_NAME)
-WORKER_POOL=$(param WORKER_POOL)
-CP_POOL=$(param CONTROL_PLANE_POOL)
+require_oc
+load_params
 
 hdr "Access"
-if oc whoami >/dev/null 2>&1; then pass "logged in"; else fail "not logged in (run: oc login)"; exit 1; fi
 for r in "patch apiservers.config.openshift.io" \
          "patch ingresscontrollers.operator.openshift.io -n openshift-ingress-operator" \
-         "create kubeletconfigs.machineconfiguration.openshift.io"; do
+         "create kubeletconfigs.machineconfiguration.openshift.io" \
+         "patch kubeletconfigs.machineconfiguration.openshift.io" \
+         "create pods -n default"; do
   # shellcheck disable=SC2086
   if [[ $(oc auth can-i $r 2>/dev/null) == yes ]]; then pass "can $r"; else fail "cannot $r (cluster-admin required)"; fi
 done
+[[ $FAIL -eq 1 ]] && { echo; echo "PREFLIGHT FAILED"; exit 1; }
 
 hdr "Cluster"
-info "version: $(oc get clusterversion version -o jsonpath='{.status.desired.version}')"
-TOPO=$(oc get infrastructure cluster -o jsonpath='{.status.controlPlaneTopology}')
-info "platform: $(oc get infrastructure cluster -o jsonpath='{.status.platformStatus.type}'), control plane topology: $TOPO"
+VERSION=$(oc_read get clusterversion version -o jsonpath='{.status.desired.version}') || rerr "cluster version"
+PLATFORM=$(oc_read get infrastructure cluster -o jsonpath='{.status.platformStatus.type}') || rerr "infrastructure"
+TOPO=$(oc_read get infrastructure cluster -o jsonpath='{.status.controlPlaneTopology}') || rerr "infrastructure"
+CPL=$(oc_read get nodes -l node-role.kubernetes.io/control-plane -o name) || rerr "nodes"
+CP_NODES=$(grep -c . <<<"$CPL")
+info "version $VERSION, platform $PLATFORM, control plane $TOPO ($CP_NODES control-plane nodes)"
+MANAGED=$(oc_read get ns openshift-backplane openshift-azure-operator --ignore-not-found -o name) || rerr "namespaces"
+if [[ -n $MANAGED ]]; then
+  warn "managed OpenShift detected (OSD/ROSA/ARO): the provider controls these settings"
+  for s in 2 3 4; do set_status "$s" RISK "managed OpenShift: confirm with the provider first"; done
+fi
 if [[ $TOPO == External ]]; then
-  warn "hosted control plane: Steps 3 and 4 are managed by the hosting cluster or provider. Do Steps 1 and 2 only."
+  for s in 2 3 4; do set_status "$s" BLOCK "hosted control plane: kubelet and control-plane TLS are set on the HostedCluster/NodePool, not here"; done
 fi
 
-hdr "Cluster health (do not start on an unhealthy cluster)"
-BAD=$(oc get co -o jsonpath='{range .items[*]}{.metadata.name}{" "}{range .status.conditions[*]}{.type}={.status}{" "}{end}{"\n"}{end}' \
-  | awk '{for (i = 2; i <= NF; i++) if ($i == "Available=False" || $i == "Degraded=True" || $i == "Progressing=True") {print $1; next}}')
-if [[ -z $BAD ]]; then pass "all ClusterOperators Available, not Degraded, not Progressing"; else fail "ClusterOperators not stable: $(echo "$BAD" | tr '\n' ' ')"; fi
-
-while read -r name updated degraded paused count; do
-  [[ -z $name ]] && continue
-  if [[ $updated != True || $degraded == True ]]; then fail "MachineConfigPool $name: Updated=$updated Degraded=$degraded"
-  elif [[ $paused == true ]]; then warn "MachineConfigPool $name is paused: kubelet changes will not roll out until unpaused"
-  else pass "MachineConfigPool $name updated ($count machines)"; fi
-done < <(oc get mcp -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Updated")].status}{" "}{.status.conditions[?(@.type=="Degraded")].status}{" "}{.spec.paused}{" "}{.status.machineCount}{"\n"}{end}')
-
-hdr "params/params.env"
-if oc get ingresscontroller "$INGRESS" -n openshift-ingress-operator >/dev/null 2>&1; then
-  pass "IngressController '$INGRESS' exists"
-else
-  fail "IngressController '$INGRESS' not found (set INGRESS_CONTROLLER_NAME)"
+hdr "Cluster health (every check must pass)"
+if BAD=$(cos_unstable); then
+  BAD=$(tr '\n' ' ' <<<"$BAD")
+  if [[ -z ${BAD// /} ]]; then pass "all ClusterOperators Available, not Degraded, not Progressing"; else fail "ClusterOperators not stable: $BAD"; fi
+else rerr "ClusterOperators"; fi
+if NODES=$(oc_read get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}') && [[ -n ${NODES//[[:space:]]/} ]]; then
+  NOTREADY=$(awk '$2 != "True" {print $1}' <<<"$NODES" | tr '\n' ' ')
+  if [[ -z ${NOTREADY// /} ]]; then pass "all $(grep -c . <<<"$NODES") nodes Ready"; else fail "nodes not Ready: $NOTREADY"; fi
+else rerr "nodes"; fi
+if POOLS_ALL=$(all_pools) && [[ -n ${POOLS_ALL// /} ]]; then
+  for p in $POOLS_ALL; do
+    if n=$(pool_machines "$p"); then
+      if pool_settled "$p" >/dev/null; then pass "MachineConfigPool $p updated ($n machines)"
+      else fail "MachineConfigPool $p is updating, degraded or unreadable"; fi
+    else rerr "MachineConfigPool $p"; fi
+  done
+elif [[ $TOPO != External ]]; then rerr "MachineConfigPools"; fi
+if [[ $TOPO != External ]]; then
+  if static_pods_settled -1; then pass "control-plane static pods at their latest revision"; else fail "a control-plane rollout is in progress (or the state is unreadable)"; fi
 fi
-for p in "$WORKER_POOL" "$CP_POOL"; do
-  if oc get mcp "$p" >/dev/null 2>&1; then
-    pass "MachineConfigPool '$p' exists ($(oc get mcp "$p" -o jsonpath='{.status.machineCount}') machines)"
-  else
-    fail "MachineConfigPool '$p' not found (set WORKER_POOL / CONTROL_PLANE_POOL)"
-  fi
-done
 
-hdr "Current TLS profiles (unset = inherits; platform default is Intermediate = TLS 1.2+)"
-show() { local v; v=$(oc get "$@" -o jsonpath='{.spec.tlsSecurityProfile.type}' 2>/dev/null); echo "${v:-unset}"; }
-info "APIServer cluster: $(show apiserver cluster)"
-info "kube-apiserver effective minimum: $(oc get kubeapiserver cluster -o jsonpath='{.spec.observedConfig.servingInfo.minTLSVersion}' 2>/dev/null)"
-while read -r ic min; do
-  [[ -z $ic ]] && continue
-  info "IngressController $ic: $(show ingresscontroller "$ic" -n openshift-ingress-operator) (effective minimum: ${min:-unknown})"
-done < <(oc get ingresscontroller -n openshift-ingress-operator -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.tlsProfile.minTLSVersion}{"\n"}{end}')
-NIC=$(oc get ingresscontroller -n openshift-ingress-operator -o name | wc -l | tr -d ' ')
-[[ $NIC -gt 1 ]] && warn "$NIC IngressControllers found: repeat Step 1 for each one you want hardened"
+hdr "Parameters (params/params.env)"
+if ICN=$(oc_read get ingresscontroller "$INGRESS_CONTROLLER_NAME" -n openshift-ingress-operator --ignore-not-found -o name); then
+  if [[ -n $ICN ]]; then pass "IngressController $INGRESS_CONTROLLER_NAME exists"
+  else fail "IngressController $INGRESS_CONTROLLER_NAME not found (INGRESS_CONTROLLER_NAME)"; set_status 1 BLOCK "IngressController not found"; fi
+else rerr "IngressController"; fi
 
-hdr "Existing KubeletConfigs (the MCO does not merge them: the newest overrides older ones per pool)"
-FOUND_KC=0
-while read -r kc; do
-  [[ -z $kc || $kc == tls13-prep-* ]] && continue
-  FOUND_KC=1
-  if [[ -n $(oc get kubeletconfig "$kc" -o jsonpath='{.spec.machineConfigPoolSelector.matchExpressions}') ]]; then
-    warn "KubeletConfig $kc uses matchExpressions: check by hand whether it targets $WORKER_POOL or $CP_POOL"
-    continue
-  fi
-  SEL=$(oc get kubeletconfig "$kc" -o go-template='{{range $k, $v := .spec.machineConfigPoolSelector.matchLabels}}{{$k}}={{$v}},{{end}}')
-  SEL=${SEL%,}
-  POOLS=$( [[ -n $SEL ]] && oc get mcp -l "$SEL" -o jsonpath='{.items[*].metadata.name}' )
-  TLS=$(oc get kubeletconfig "$kc" -o jsonpath='{.spec.tlsSecurityProfile.type}')
-  for p in $POOLS; do
-    if [[ $p == "$WORKER_POOL" || $p == "$CP_POOL" ]]; then
-      if [[ $p == "$WORKER_POOL" ]]; then step=Step-2; else step=Step-3; fi
-      block "$step" "KubeletConfig $kc targets pool $p (tls=${TLS:-unset}). Do not run $step: it would override that KubeletConfig. Use README 'Existing KubeletConfig'."
-    else
-      info "KubeletConfig $kc targets pool $p (not in params)"
+# ------------------------------------------------------------------ step 1
+hdr "Step 1: IngressController $INGRESS_CONTROLLER_NAME"
+IC=(ingresscontroller "$INGRESS_CONTROLLER_NAME" -n openshift-ingress-operator)
+if [[ -z $(st 1 | grep BLOCK) ]]; then
+  t=$(profile_type_of "${IC[@]}") || rerr "IngressController profile"
+  m=$(ingress_min "$INGRESS_CONTROLLER_NAME") || rerr "IngressController status"
+  info "current profile: ${t:-unset (follows APIServer)}; effective minimum: $m"
+  [[ $t == Modern ]] && set_status 1 DONE "already Modern"
+  REPLICAS=$(oc_read get deploy "router-$INGRESS_CONTROLLER_NAME" -n openshift-ingress -o jsonpath='{.spec.replicas}') || rerr "router deployment"
+  [[ ${REPLICAS:-0} =~ ^[01]$ ]] && info "router has ${REPLICAS:-0} replica(s): expect a short ingress interruption during the rollout"
+  if RT=$(oc_read get route -A -o jsonpath='{range .items[*]}{.spec.tls.termination}{"\n"}{end}'); then
+    info "$(grep -c '^passthrough$' <<<"$RT") passthrough routes: not changed (the workload terminates TLS)"
+  else rerr "routes"; fi
+  info "re-encrypt backends: not changed (the router minimum applies to client-facing TLS only)"
+  NIC=$(oc_read get ingresscontroller -n openshift-ingress-operator -o name) || rerr "IngressControllers"
+  [[ $(grep -c . <<<"$NIC") -gt 1 ]] && info "$(grep -c . <<<"$NIC") IngressControllers exist; this step changes only $INGRESS_CONTROLLER_NAME"
+fi
+
+# ------------------------------------------------------------- steps 2 + 3
+if [[ $TOPO != External ]]; then
+  KCL=$(oc_read get kubeletconfig -o jsonpath='{.items[*].metadata.name}') || rerr "KubeletConfigs"
+  KC_TOTAL=$(wc -w <<<"$KCL" | tr -d ' ')
+  for kc in $KCL; do
+    c=$(kc_latest_condition "$kc") || { rerr "KubeletConfig $kc"; continue; }
+    if [[ $c == Failure* ]]; then
+      set_status 2 BLOCK "KubeletConfig $kc is failing: $c"
+      set_status 3 BLOCK "KubeletConfig $kc is failing: $c"
     fi
   done
-  [[ -z $POOLS ]] && info "KubeletConfig $kc targets no pool"
-done < <(oc get kubeletconfig -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
-[[ $FOUND_KC -eq 0 ]] && pass "none besides tls13-prep"
+fi
+for s in 2 3; do
+  [[ $TOPO == External ]] && break
+  pool=$(step_pool "$s")
+  ours=tls13-prep-$pool
+  hdr "Step $s: kubelet, pool $pool"
+  pool_exists "$pool"; rc=$?
+  if [[ $rc -eq 3 ]]; then rerr "MachineConfigPool $pool"; continue; fi
+  if [[ $rc -ne 0 ]]; then set_status "$s" BLOCK "MachineConfigPool $pool not found (check params.env)"; continue; fi
 
-hdr "Routes"
-PT=$(oc get route -A -o jsonpath='{range .items[*]}{.spec.tls.termination}{"\n"}{end}' | grep -c '^passthrough$')
-info "passthrough routes: $PT (Step 1 does not change these: the workload terminates TLS)"
+  affected=$(affected_pools "$pool" | tr '\n' ' ') || { rerr "pool inheritance"; continue; }
+  machines=0 bad=0
+  for p in $affected; do
+    if n=$(pool_machines "$p"); then machines=$(( machines + n )); else bad=1; fi
+  done
+  [[ $bad -eq 1 ]] && { rerr "machine counts"; continue; }
+  info "pools that receive this change: $affected($machines machines)"
+  [[ $affected != "$pool " ]] && info "custom pools inherit $pool configuration: they roll out too"
+  paused=$(pool_paused "$pool") || { rerr "pool $pool"; continue; }
+  [[ $paused == true ]] && set_status "$s" BLOCK "pool $pool is paused: the change would not roll out"
 
-hdr "Node TLS library (needed by scripts/verify.sh for ML-KEM checks)"
-NODE=$(oc get nodes -l node-role.kubernetes.io/control-plane -o name 2>/dev/null | head -1)
-[[ -z $NODE ]] && NODE=$(oc get nodes -o name | head -1)
-info "node OS: $(oc get "$NODE" -o jsonpath='{.status.nodeInfo.osImage}')"
+  # shellcheck disable=SC2086
+  owners=$(kubeletconfigs_in_pools $affected | tr '\n' ' ') || { rerr "KubeletConfig machine configs"; continue; }
+  others=""
+  for k in $owners; do [[ $k == "$ours" ]] || others+="$k "; done
+  ours_exists=$(oc_read get kubeletconfig "$ours" --ignore-not-found -o name) || { rerr "KubeletConfig $ours"; continue; }
+  ours_t=""
+  [[ -n $ours_exists ]] && { ours_t=$(profile_type_of kubeletconfig "$ours") || { rerr "KubeletConfig $ours"; continue; }; }
+  # shellcheck disable=SC2086
+  set -- $others
 
-hdr "Server-side dry run of every step (validates against your API, changes nothing)"
-for d in steps/*/; do
-  if out=$(oc apply -k "$d" --server-side --field-manager=tls13-prep --dry-run=server 2>&1); then
-    pass "${d%/}"
+  if [[ -n $ours_exists ]]; then
+    if [[ $# -gt 0 ]]; then
+      set_status "$s" BLOCK "KubeletConfig $ours and also $others affect $affected: which one wins is unclear. Resolve manually (README: Existing KubeletConfig)."
+    elif [[ $ours_t == Modern ]] && word_in "$ours" "$owners"; then
+      set_status "$s" DONE "KubeletConfig $ours is Modern and rendered into $affected"
+    elif [[ $ours_t == Modern ]]; then
+      set_status "$s" BLOCK "KubeletConfig $ours exists but is not rendered into pool $pool: check oc get kubeletconfig $ours -o yaml"
+    else
+      eval "POOLS$s=\"\$affected\""
+      info "KubeletConfig $ours exists with profile '${ours_t:-unset}': will set Modern"
+    fi
+  elif [[ $machines -eq 0 ]]; then
+    set_status "$s" SKIP "no machines in: $affected"
+  elif [[ $# -eq 0 ]]; then
+    [[ $KC_TOTAL -ge 10 ]] && set_status "$s" BLOCK "10 KubeletConfigs exist: the MCO creates no machine config for an 11th"
+    eval "POOLS$s=\"\$affected\""
+    info "will create KubeletConfig $ours"
+  elif [[ $# -eq 1 ]]; then
+    k=$1
+    kpools=$(pools_of_kubeletconfig "$k" | tr '\n' ' ') || { rerr "pools of KubeletConfig $k"; continue; }
+    kt=$(profile_type_of kubeletconfig "$k") || { rerr "KubeletConfig $k"; continue; }
+    if ! word_in "$pool" "$kpools"; then
+      set_status "$s" BLOCK "pool(s) $kpools have their own KubeletConfig $k; a KubeletConfig for $pool may override it. Resolve manually (README: Existing KubeletConfig)."
+    elif [[ $kt == Modern ]]; then
+      set_status "$s" DONE "existing KubeletConfig $k is Modern and is the only one on $affected"
+    else
+      eval "PATCH_KC$s=\$k; POOLS$s=\"\$kpools\""
+      set_status "$s" BLOCK "KubeletConfig $k already targets pool $pool (pools: $kpools). The MCO does not merge KubeletConfigs: a new one would override $k. Use: scripts/apply.sh $s --patch-existing $k"
+      g=$(gitops_managers kubeletconfig "$k" | tr '\n' ' ') || { rerr "KubeletConfig $k managers"; continue; }
+      [[ -n ${g// /} ]] && set_status "$s" RISK "KubeletConfig $k is managed by: $g. It may revert the change: make it at its source."
+    fi
   else
-    fail "${d%/}: $out"
+    set_status "$s" BLOCK "several KubeletConfigs affect $affected: $others. Resolve manually (README: Existing KubeletConfig)."
   fi
 done
 
+# ------------------------------------------------------------------ step 4
+hdr "Step 4: control plane (APIServer)"
+t=$(profile_type_of apiserver cluster) || rerr "APIServer"
+m=$(kas_min) || rerr "kube-apiserver config"
+info "current profile: ${t:-unset (Intermediate)}; kube-apiserver minimum: $m"
+[[ $t == Modern ]] && set_status 4 DONE "already Modern"
+if [[ $TOPO != External ]]; then
+  case $PLATFORM in
+    AWS) info "AWS: API load balancer is an NLB; AWS documents that NLB HTTPS health checks pass TLS 1.3-only targets" ;;
+    Azure|GCP|IBMCloud|PowerVS|AlibabaCloud)
+      set_status 4 RISK "$PLATFORM API load balancer uses HTTPS health checks; the provider does not document TLS 1.3 support for them. If they fail, the API is unreachable through the load balancer. Test on a non-production $PLATFORM cluster first." ;;
+    BareMetal|VSphere|OpenStack|Nutanix|Ovirt)
+      lp=$(tr '[:upper:]' '[:lower:]' <<<"$PLATFORM")
+      lbt=$(oc_read get infrastructure cluster -o jsonpath="{.status.platformStatus.$lp.loadBalancer.type}") || rerr "load balancer type"
+      if [[ $lbt == UserManaged ]]; then
+        set_status 4 RISK "user-managed API load balancer: if it health-checks 6443 or 22623 over HTTPS, confirm it supports TLS 1.3"
+      else
+        info "$PLATFORM: built-in API load balancer"
+      fi ;;
+    *)
+      if [[ $CP_NODES -gt 1 ]]; then
+        set_status 4 RISK "external API load balancer: if it health-checks 6443 or 22623 over HTTPS, confirm it supports TLS 1.3"
+      else
+        info "single control-plane node: no API load balancer"
+      fi ;;
+  esac
+  for s in 2 3; do
+    if [[ $(st "$s") != DONE && $(st "$s") != SKIP ]]; then
+      set_status 4 RISK "Step $s is not done: kubelets on pool $(step_pool "$s") follow the APIServer profile when theirs is unset, so Step 4 may reboot those nodes. Do Step $s first."
+    fi
+  done
+  IDP=$(oc_read get oauth cluster -o jsonpath='{.spec.identityProviders[*].type}') || rerr "OAuth"
+  info "identity providers (${IDP:-none}): not affected; the OAuth server's connections to them do not use the cluster TLS profile"
+  if CPN=$(control_plane_node) && [[ -n $CPN ]]; then
+    NODE_FACTS=$(on_node "$CPN" '
+      [ -s /etc/kubernetes/static-pod-resources/kube-apiserver-certs/secrets/node-kubeconfigs/localhost-recovery.kubeconfig ] && echo RECOVERY=yes || echo RECOVERY=no
+      b=$(find /home/core/assets/backup -maxdepth 1 -name "snapshot_*.db" -mmin -1440 2>/dev/null | head -1)
+      [ -n "$b" ] && echo BACKUP=yes || echo BACKUP=no
+      echo OPENSSL=$(openssl version | awk "{print \$2}")')
+    if grep -q RECOVERY=yes <<<"$NODE_FACTS"; then pass "break-glass kubeconfig present on ${CPN#node/} (docs/BREAK-GLASS.md)"
+    else set_status 4 RISK "break-glass kubeconfig not confirmed on ${CPN#node/}"; fi
+    if grep -q BACKUP=yes <<<"$NODE_FACTS"; then pass "etcd backup from the last 24h on ${CPN#node/}"
+    else set_status 4 RISK "no etcd backup from the last 24h in /home/core/assets/backup on ${CPN#node/}. Run scripts/etcd-backup.sh (or accept if you back up elsewhere)."; fi
+    o=$(sed -n 's/^OPENSSL=//p' <<<"$NODE_FACTS")
+    info "node OpenSSL ${o:-unknown} (3.5+ lets verify.sh test ML-KEM)"
+  else
+    set_status 4 RISK "no control-plane node found to check backups and break-glass access"
+  fi
+fi
+
+# ------------------------------------------------------------- all steps
+hdr "Field ownership and server-side dry run"
+for s in 1 4; do
+  [[ $(st "$s") == DONE || $(st "$s") == SKIP || $(st "$s") == BLOCK ]] && continue
+  case $s in 1) obj=("${IC[@]}") ;; 4) obj=(apiserver cluster) ;; esac
+  if g=$(gitops_managers "${obj[@]}"); then
+    g=$(tr '\n' ' ' <<<"$g")
+    [[ -n ${g// /} ]] && set_status "$s" RISK "${obj[0]} ${obj[1]} is managed by: $g. It may revert the change: make it at the source."
+  else rerr "${obj[0]} managers"; fi
+done
+for s in 1 2 3 4; do
+  [[ $(st "$s") == DONE || $(st "$s") == SKIP ]] && continue
+  [[ $TOPO == External && $s != 1 ]] && continue
+  k=$(eval "echo \${PATCH_KC$s:-}")
+  if [[ -n $k ]]; then
+    if out=$(oc patch kubeletconfig "$k" --type=json --dry-run=server \
+        -p "[{\"op\":\"add\",\"path\":\"/spec/tlsSecurityProfile\",\"value\":$MODERN_JSON}]" 2>&1); then
+      pass "Step $s (--patch-existing $k): dry run accepted"
+    else set_status "$s" BLOCK "dry run of patching $k failed: $out"; fi
+    continue
+  fi
+  if out=$(oc apply -k "$(step_dir "$s")" --server-side --field-manager="$FIELD_MANAGER" --dry-run=server 2>&1); then
+    pass "Step $s: dry run accepted"
+  elif grep -q -i conflict <<<"$out"; then
+    set_status "$s" BLOCK "the TLS profile is already set by another field manager. After checking nothing will set it back: scripts/apply.sh $s --take-ownership ($out)"
+  else
+    set_status "$s" BLOCK "dry run failed: $out"
+  fi
+done
+
+hdr "Summary"
+if [[ $FAIL -ne 0 ]]; then
+  for s in 1 2 3 4; do eval "B$s=1"; eval "R$s=\"\${R$s}\${R$s:+ | }BLOCK: preflight has FAIL items\""; done
+fi
+for s in 1 2 3 4; do printf '  STEP %s  %s\n' "$s" "$(st "$s")"; done
+if [[ -n ${PREFLIGHT_OUT:-} ]]; then
+  {
+    printf 'PF_FAIL=%q\n' "$FAIL"
+    for s in 1 2 3 4; do
+      printf 'PF_S%s=%q\nPF_R%s=%q\n' "$s" "$(st "$s")" "$s" "$(eval "echo \"\$R$s\"")"
+    done
+    printf 'PF_PATCH_KC2=%q\nPF_PATCH_KC3=%q\nPF_POOLS2=%q\nPF_POOLS3=%q\n' "$PATCH_KC2" "$PATCH_KC3" "$POOLS2" "$POOLS3"
+  } > "$PREFLIGHT_OUT"
+fi
 echo
-[[ -n $BLOCKED ]] && echo "Skip: ${BLOCKED}(use README 'Existing KubeletConfig' for those pools)"
-if [[ $FAIL -eq 0 ]]; then echo "PREFLIGHT OK"; else echo "PREFLIGHT FAILED: fix every FAIL above before continuing."; fi
+if [[ $FAIL -eq 0 ]]; then echo "PREFLIGHT OK"; else echo "PREFLIGHT FAILED: fix every FAIL above. No step may run."; fi
 exit $FAIL

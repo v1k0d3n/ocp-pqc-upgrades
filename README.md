@@ -5,14 +5,14 @@ OpenShift cluster you control today, without a cluster upgrade:
 
 | Step | Object | Surface |
 |---|---|---|
-| 1 | `IngressController` | Router: every edge and re-encrypt route |
-| 2 | `KubeletConfig` (compute pool) | Kubelet on compute nodes |
-| 3 | `KubeletConfig` (control-plane pool) | Kubelet on control-plane nodes |
+| 1 | `IngressController` | Router: client side of every edge and re-encrypt route |
+| 2 | `KubeletConfig`, compute pool | Kubelet on compute nodes |
+| 3 | `KubeletConfig`, control-plane pool | Kubelet on control-plane nodes |
 | 4 | `APIServer` | kube-apiserver, kube-controller-manager, kube-scheduler, openshift-apiserver, oauth-apiserver, oauth-server, etcd, machine-config-operator, machine-config-server |
 
 **Why TLS 1.3:** post-quantum hybrid key exchange (ML-KEM, for example
 `X25519MLKEM768`) exists only in TLS 1.3. An endpoint that still accepts
-TLS 1.2 lets any client fall back to classical key exchange. Encrypted traffic
+TLS 1.2 lets any client fall back to classical key exchange. Traffic
 recorded today can be decrypted later ("harvest now, decrypt later").
 
 - If your components already offer ML-KEM, these steps remove the TLS 1.2 fallback.
@@ -23,23 +23,43 @@ recorded today can be decrypted later ("harvest now, decrypt later").
 workloads, operators with their own TLS stacks, certificate signatures (ML-DSA),
 node crypto policy, FIPS mode.
 
+## Safety model
+
+- `scripts/preflight.sh` reads the live cluster and gives every step a status.
+  It changes nothing.
+- `scripts/apply.sh <step>` refuses to run unless the preflight allows it. It
+  asks you to type a confirmation, then backs up the exact current state,
+  applies, waits with time limits, and verifies with real TLS handshakes.
+- `scripts/rollback.sh <step>` restores the exact backed-up state. It refuses
+  to run against a different cluster.
+- Nothing rolls back by itself. On a failure, `apply.sh` stops and prints the
+  rollback command. A second change during a failing rollout can make things
+  worse, so you decide.
+- [docs/BREAK-GLASS.md](docs/BREAK-GLASS.md) covers recovery when the API is
+  unreachable.
+
+| Status | Meaning |
+|---|---|
+| `READY` | `apply.sh` will run it |
+| `DONE` | Already applied |
+| `SKIP` | Nothing to do (for example, a pool with no machines) |
+| `RISK` | Runs only with `--accept-risks`, after you have checked every RISK line |
+| `BLOCK` | Will not run. The reason says what to do |
+
 ## Requirements
 
-- Self-managed OpenShift 4. Tested on 4.22. `scripts/preflight.sh` validates
-  every step against your cluster's API before you change anything.
-- Managed OpenShift (ROSA, ARO, OSD) or hosted control planes: Steps 3 and 4
-  are controlled by the provider. Ask the provider first.
-- `cluster-admin`, `oc`, `bash`. No other tools.
-- A maintenance window for Steps 2–4: nodes reboot and the control plane
-  rolls out.
+- Self-managed OpenShift 4. Tested on 4.22.
+- Managed OpenShift (ROSA, ARO, OSD): the preflight marks Steps 2–4 `RISK`.
+  Ask the provider first.
+- Hosted control planes: only Step 1 applies. The preflight blocks the rest.
+- `cluster-admin`, `oc`, `bash` (3.2 or later). No other tools.
+- A maintenance window for Steps 2–4.
 
-## Disruption and rollback
-
-| Step | What happens | Single-node cluster | Rollback |
-|---|---|---|---|
-| 1 | Router pods redeploy, one at a time | Brief ingress interruption | [R1](#rollback) |
-| 2, 3 | Pool updates: each node is drained and **rebooted**, one at a time | The only node reboots | [R2](#rollback) |
-| 4 | Control-plane components roll out | API unavailable for periods | [R4](#rollback) |
+| Step | Disruption |
+|---|---|
+| 1 | Router pods redeploy. One router replica: short ingress interruption |
+| 2, 3 | Each node in the pool is drained and **rebooted**, one at a time |
+| 4 | Control plane rolls out. Single-node cluster: API unavailable for periods |
 
 ---
 
@@ -62,59 +82,67 @@ Edit `params/params.env`. The defaults fit a standard install.
 | `WORKER_POOL` | `worker` | Your compute MachineConfigPool |
 | `CONTROL_PLANE_POOL` | `master` | Your control-plane MachineConfigPool |
 
-Load them into your shell (every later command uses them):
+### P3. Log in
+
+Use a `cluster-admin` login. Keep the installer's `auth/kubeconfig` ready as a
+fallback: it uses certificates, not OAuth.
 
 ```sh
-set -a; source params/params.env; set +a
+oc login ...
 ```
 
-### P3. Run the preflight
+### P4. Run the preflight
 
 ```sh
-oc login ...            # as cluster-admin
 scripts/preflight.sh
 ```
 
-Do not continue until it prints `PREFLIGHT OK`. A `BLOCK` line names a step to
-replace with [Existing KubeletConfig](#existing-kubeletconfig). It reads only, and checks:
+It must end with `PREFLIGHT OK`. Fix every `FAIL`, then read each step's status.
 
-- access, cluster health, MachineConfigPool state
-- that your parameters match real objects
-- current TLS profiles
-- existing KubeletConfigs that Steps 2/3 would override
-- passthrough route count
+The preflight checks:
+
+- access, ClusterOperators, nodes, MachineConfigPools, control-plane revisions
+- your parameters against real objects
+- current TLS profiles and who manages them (GitOps or policy controllers revert changes)
+- KubeletConfigs that a new one would override, including custom pools that inherit the compute pool
+- API load balancer health checks, by platform
+- etcd backup and break-glass kubeconfig on a control-plane node
 - a server-side dry run of every step
 
-### P4. Record a baseline
+### P5. Record a baseline
 
 ```sh
 scripts/verify.sh
 ```
 
-Example output, before hardening:
-
 ```
-ENDPOINT                 TLS1.2    HYBRID                 RESULT
-api                      accepted  X25519MLKEM768         ACTION: PQ hybrid offered but TLS 1.2 still accepted
-ingress                  accepted  X25519MLKEM768         ACTION: PQ hybrid offered but TLS 1.2 still accepted
-kubelet                  accepted  X25519MLKEM768         ACTION: PQ hybrid offered but TLS 1.2 still accepted
+ENDPOINT                 STEP  TLS1.2      HYBRID               RESULT
+ingress                  1     accepted    X25519MLKEM768       ACTION: TLS 1.2 still accepted
+kubelet-worker           2     accepted    X25519MLKEM768       ACTION: TLS 1.2 still accepted
+kubelet-master           3     accepted    X25519MLKEM768       ACTION: TLS 1.2 still accepted
+api                      4     accepted    X25519MLKEM768       ACTION: TLS 1.2 still accepted
+oauth                    4     accepted    X25519MLKEM768       ACTION: TLS 1.2 still accepted
+etcd                     4     accepted    X25519MLKEM768       ACTION: TLS 1.2 still accepted
+...
 ```
 
-`HYBRID` shows `-` when the component does not offer ML-KEM yet. That is
+Exit code 1 is expected here: it means at least one endpoint still accepts
+TLS 1.2. Exit code 0 means every endpoint answered and rejected TLS 1.2.
+
+`HYBRID` shows `-` when a component does not offer ML-KEM yet. That is
 expected on older releases. These steps still apply.
 
-For a cluster-wide view, including the endpoints this repository does not
-change, install the
-[OpenShift Console Cryptography Plugin](https://github.com/v1k0d3n/openshift-console-crypto-plugin)
-(follow its README). Its live scan lists every service and route that still
-accepts TLS 1.2.
+For a cluster-wide view, including endpoints this repository does not change,
+install the
+[OpenShift Console Cryptography Plugin](https://github.com/v1k0d3n/openshift-console-crypto-plugin).
+Its live scan lists every service and route that still accepts TLS 1.2.
 
-### P5. Check your clients
+### P6. Check your clients
 
-After Step 1, clients of routes need TLS 1.3. After Step 4, clients of the
-API server and OAuth need TLS 1.3.
+After Step 1, clients of edge and re-encrypt routes need TLS 1.3. After
+Step 4, clients of the API server and OAuth need TLS 1.3.
 
-Clients that **cannot** do TLS 1.3:
+These **cannot** do TLS 1.3:
 
 - RHEL 7 / CentOS 7 system tools (OpenSSL 1.0.2): `curl`, Python, Ansible run there
 - Anything built against OpenSSL older than 1.1.1
@@ -124,90 +152,92 @@ Clients that **cannot** do TLS 1.3:
 - Load balancers that run HTTPS health checks or re-encrypt to the cluster,
   TLS-inspecting proxies and firewalls, monitoring, backup and SIEM agents
 
-Test each client host against the endpoint it uses. Success means it is ready:
+No cluster log records which TLS version a client used. Test from each
+client host instead. Success means that host is ready:
 
 ```sh
 curl -sS -o /dev/null --tlsv1.3 https://<route-or-api-host>
 ```
 
-Replace or upgrade any client that fails before you continue.
+Upgrade or replace every client that fails before you continue.
 
 ---
 
 ## Apply
 
-Apply one step at a time. Verify each step before you start the next one.
-Every step uses server-side apply: it sets only the TLS profile field and
-leaves the rest of each object unchanged.
+One step at a time, in order. `apply.sh` reruns the preflight before every step.
+
+For every step:
+
+```sh
+scripts/apply.sh <step> --dry-run     # server-side validation, no change
+scripts/apply.sh <step>               # confirm, backup, apply, wait, verify
+```
+
+`apply.sh` ends with `STEP <n> COMPLETE` or `STEP <n> DID NOT COMPLETE`.
+On the second, read the message and decide whether to run the printed
+rollback command.
+
+Wait limits in minutes, overridable: `WAIT_INGRESS_MIN` (30),
+`WAIT_POOL_MIN` (60 + 20 per machine), `WAIT_CONTROL_PLANE_MIN` (90).
 
 ### Step 1. Ingress
 
 ```sh
-oc diff  -k steps/1-ingress --server-side --field-manager=tls13-prep
-oc apply -k steps/1-ingress --server-side --field-manager=tls13-prep
-
-until [ "$(oc get ingresscontroller/$INGRESS_CONTROLLER_NAME -n openshift-ingress-operator \
-  -o jsonpath='{.status.tlsProfile.minTLSVersion}')" = VersionTLS13 ]; do sleep 5; done
-oc -n openshift-ingress rollout status deployment/router-$INGRESS_CONTROLLER_NAME
+scripts/apply.sh 1
 ```
 
-Check: `scripts/verify.sh` shows `ingress` and `oauth` with `TLS1.2 rejected`.
+Changes only the client-facing side of the router. Passthrough routes and
+router-to-backend (re-encrypt) connections are not changed.
 
-More IngressControllers: change `INGRESS_CONTROLLER_NAME`, reload P2, repeat Step 1.
+More IngressControllers: set `INGRESS_CONTROLLER_NAME`, run Step 1 again.
 
 ### Step 2. Kubelet, compute nodes
 
-Skip this step if the preflight shows `0 machines` for `$WORKER_POOL`
-(single-node and compact clusters).
-
-If the preflight shows `BLOCK` for this step, do
-[Existing KubeletConfig](#existing-kubeletconfig) instead.
-
 ```sh
-oc diff  -k steps/2-kubelet-workers --server-side --field-manager=tls13-prep
-oc apply -k steps/2-kubelet-workers --server-side --field-manager=tls13-prep
-
-oc wait mcp/$WORKER_POOL --for=condition=Updating=True --timeout=10m
-oc wait mcp/$WORKER_POOL --for=condition=Updated=True  --timeout=180m
+scripts/apply.sh 2
 ```
 
-Check: `oc get mcp $WORKER_POOL` shows `UPDATED True`, `DEGRADED False`.
+`SKIP` when the pool has no machines (single-node and compact clusters).
+`BLOCK` with `--patch-existing`: see [Existing KubeletConfig](#existing-kubeletconfig).
 
 ### Step 3. Kubelet, control-plane nodes
 
-If the preflight shows `BLOCK` for this step, do
-[Existing KubeletConfig](#existing-kubeletconfig) instead.
-
 ```sh
-oc diff  -k steps/3-kubelet-control-plane --server-side --field-manager=tls13-prep
-oc apply -k steps/3-kubelet-control-plane --server-side --field-manager=tls13-prep
-
-oc wait mcp/$CONTROL_PLANE_POOL --for=condition=Updating=True --timeout=10m
-oc wait mcp/$CONTROL_PLANE_POOL --for=condition=Updated=True  --timeout=180m
+scripts/apply.sh 3
 ```
 
-Check: `scripts/verify.sh` shows `kubelet` with `TLS1.2 rejected`.
-
-Steps 2 and 3 set the kubelet profile explicitly. Step 4 then does not start
-an unplanned node rollout. (The 4.22 API says an unset kubelet profile
-follows the `APIServer` profile.)
+Same rules as Step 2.
 
 ### Step 4. Control plane
 
-Run P5 again for API and OAuth clients first: CI systems, automation,
-monitoring, and anyone's `oc`/`kubectl`.
+Do Steps 2 and 3 first. The 4.22 API says a kubelet without its own profile
+follows the `APIServer` profile, so Step 4 could otherwise reboot nodes. The
+preflight marks Step 4 `RISK` until Steps 2 and 3 are `DONE` or `SKIP`.
 
-```sh
-oc diff  -k steps/4-control-plane --server-side --field-manager=tls13-prep
-oc apply -k steps/4-control-plane --server-side --field-manager=tls13-prep
+1. Run P6 again for API and OAuth clients: CI systems, automation,
+   monitoring, and everyone's `oc` and `kubectl`.
+2. Take an etcd backup. Copy it off the node to secure storage:
 
-sleep 120
-oc adm wait-for-stable-cluster --minimum-stable-period=5m
-oc get kubeapiserver cluster -o jsonpath='{.spec.observedConfig.servingInfo.minTLSVersion}{"\n"}'
-```
+   ```sh
+   scripts/etcd-backup.sh
+   ```
 
-Expected: `VersionTLS13`. If a MachineConfigPool starts updating, let it finish
-(`oc get mcp`).
+3. Save the break-glass command for your cluster (git-ignored file). Keep a
+   copy outside the cluster:
+
+   ```sh
+   scripts/rollback.sh 4 --print-break-glass > break-glass-step4.txt
+   ```
+
+   `apply.sh 4` also writes it to `backups/<time>-step4/break-glass.txt`.
+
+4. Confirm SSH or console access to a control-plane node.
+5. Apply:
+
+   ```sh
+   scripts/apply.sh 4
+   ```
 
 ---
 
@@ -221,95 +251,138 @@ scripts/verify.sh
 |---|---|---|
 | `READY (TLS 1.3 only, PQ hybrid)` | Done | None |
 | `TLS 1.3 only, no PQ hybrid yet` | Prepared. The component's TLS library does not offer ML-KEM yet | Plan the platform update with Red Hat |
-| `ACTION: ...TLS 1.2 accepted` | Step not applied, or not rolled out yet | Re-check that step |
-| `UNREACHABLE` | Endpoint not reachable from the test node | Check the address or network policy |
+| `ACTION: ...TLS 1.2 ...` | The step for that endpoint is not applied or not rolled out | Check that step |
+| `UNREACHABLE` / `UNKNOWN` | No connection, or an unexpected handshake result | Investigate before continuing |
+| `UNREACHABLE` | Not reachable from the test node | Check the address or network policy |
 
 The script tests the hybrid groups `X25519MLKEM768`, `SecP256r1MLKEM768`
-(used in FIPS mode) and `SecP384r1MLKEM1024`. It needs OpenSSL 3.5 or later
-on the node. Older nodes report only the TLS 1.2 result.
+(FIPS mode) and `SecP384r1MLKEM1024`, if the node's OpenSSL supports ML-KEM.
 
 ---
 
-## What remains
+## Roll back
 
-These are outside the supported TLS profile settings. Use the crypto dashboard
-to find them. Take each one to its owner, or open a case with Red Hat.
+Undo in reverse order: 4, then 3 and 2, then 1.
 
-| Dashboard finding | Why this repository does not change it | Next action |
-|---|---|---|
-| Passthrough route or "end-to-end workload TLS" still accepts TLS 1.2 | The workload terminates TLS, not the router | Set TLS 1.3 minimum in the workload's own server config |
-| Operator or component endpoint still accepts TLS 1.2 after Step 4 | It ships its own TLS stack and ignores the cluster profile | Check the operator's own TLS settings. Otherwise, Red Hat support case |
-| Node shows ML-KEM not available | Node OS TLS library is too old | Cluster upgrade. Plan it with Red Hat |
-| Certificates: 0 ML-DSA | Platform CAs and certificates are classical. No supported switch exists | No action. Track Red Hat guidance |
-| FIPS mode | Set at install time only | No action here. Hybrid groups use NIST curves in FIPS mode |
+```sh
+scripts/rollback.sh <step> --dry-run     # server-side validation, no change
+scripts/rollback.sh <step>               # confirm, restore, wait
+```
 
-Do not change the RHCOS system crypto policy or FIPS mode as part of this work.
+- It uses the newest backup of that step that was actually applied, or `--backup backups/<dir>`.
+- A profile that was unset before is removed. A profile that was set before
+  is restored to its exact previous value.
+- A KubeletConfig that `apply.sh` created is deleted. An existing one that
+  `--patch-existing` changed gets its previous value back.
+- Kubelet rollbacks reboot the pool's nodes again.
+
+API unreachable: [docs/BREAK-GLASS.md](docs/BREAK-GLASS.md).
+
+### Manual rollback
+
+Without a backup (for example, a change made by hand), return a surface to
+the platform default (`Intermediate`, TLS 1.2+) by removing the field:
+
+```sh
+oc patch ingresscontroller/<name> -n openshift-ingress-operator --type=json \
+  -p '[{"op":"remove","path":"/spec/tlsSecurityProfile"}]'
+oc patch apiserver cluster --type=json \
+  -p '[{"op":"remove","path":"/spec/tlsSecurityProfile"}]'
+oc delete kubeletconfig tls13-prep-<pool>
+```
 
 ---
 
 ## Existing KubeletConfig
 
-The Machine Config Operator does not merge KubeletConfigs that target the same
-pool: the newest one overrides the older ones. Applying Step 2 or 3 on a pool
-that already has a KubeletConfig would drop that KubeletConfig's settings.
-The preflight shows `BLOCK` for the step when this applies.
+The Machine Config Operator does not merge KubeletConfigs that target the
+same pool: the newest one overrides the older ones. A new KubeletConfig
+would drop the existing one's settings.
 
-For that pool, skip the step and add the profile to the existing KubeletConfig:
+The preflight finds these from the live MachineConfigs and blocks the step.
 
-```sh
-oc patch kubeletconfig <name> --type=merge \
-  -p '{"spec":{"tlsSecurityProfile":{"type":"Modern","modern":{}}}}'
-```
-
-Then run the two `oc wait mcp/...` commands from that step.
-
-## Rollback
-
-Undo in reverse order: R4, then R3/R2, then R1.
-
-**R4. Control plane**
+**One existing KubeletConfig on that pool:** add the profile to it:
 
 ```sh
-oc patch apiserver cluster --type=json \
-  -p '[{"op":"remove","path":"/spec/tlsSecurityProfile"}]'
-sleep 120 && oc adm wait-for-stable-cluster --minimum-stable-period=5m
+scripts/apply.sh <2|3> --patch-existing <name>
 ```
 
-**R2 / R3. Kubelet** (nodes reboot again)
+The backup records its previous value. `rollback.sh` restores it.
+
+If that KubeletConfig is managed by GitOps or a policy (the preflight warns),
+make the change in its source instead. Otherwise it is reverted.
+
+**Several KubeletConfigs, or a custom pool with its own KubeletConfig:** the
+preflight blocks the step. Add the profile to each KubeletConfig by hand,
+one at a time, waiting for each pool to finish. Or ask Red Hat support.
+
+## Taking over a profile set by someone else
+
+If the TLS profile field was set by another tool or by hand, the server-side
+dry run reports a field-manager conflict and the preflight blocks the step.
+After you confirm that nothing will set it back:
 
 ```sh
-oc delete kubeletconfig tls13-prep-$WORKER_POOL         # R2
-oc delete kubeletconfig tls13-prep-$CONTROL_PLANE_POOL  # R3
-oc wait mcp --all --for=condition=Updated=True --timeout=180m
+scripts/apply.sh <step> --take-ownership
 ```
 
-For an [existing KubeletConfig](#existing-kubeletconfig), remove the field instead:
+The backup records the previous value. `rollback.sh` restores it.
 
-```sh
-oc patch kubeletconfig <name> --type=json \
-  -p '[{"op":"remove","path":"/spec/tlsSecurityProfile"}]'
-```
+---
 
-**R1. Ingress**
+## What remains
 
-```sh
-oc patch ingresscontroller/$INGRESS_CONTROLLER_NAME -n openshift-ingress-operator --type=json \
-  -p '[{"op":"remove","path":"/spec/tlsSecurityProfile"}]'
-```
+These are outside the supported TLS profile settings. Use the crypto
+dashboard to find them. Take each one to its owner, or open a case with Red Hat.
 
-Removing the field returns each surface to the platform default (`Intermediate`, TLS 1.2+).
+| Dashboard finding | Why this repository does not change it | Next action |
+|---|---|---|
+| Passthrough route or "end-to-end workload TLS" accepts TLS 1.2 | The workload terminates TLS, not the router | Set a TLS 1.3 minimum in the workload's own server config |
+| Operator or component endpoint accepts TLS 1.2 after Step 4 | It ships its own TLS stack and ignores the cluster profile | Check the operator's own TLS settings. Otherwise, Red Hat support case |
+| Node shows ML-KEM not available | The node OS TLS library is too old | Cluster upgrade. Plan it with Red Hat |
+| Certificates: 0 ML-DSA | Platform CAs and certificates are classical. No supported switch exists | No action. Track Red Hat guidance |
+| FIPS mode | Set at install time only | No action. Hybrid groups use NIST curves in FIPS mode |
+
+Do not change the RHCOS system crypto policy or FIPS mode as part of this work.
+
+---
+
+## What was verified, and how
+
+| Claim | Source |
+|---|---|
+| `Modern` is supported for the APIServer, IngressController and KubeletConfig | OpenShift 4.22 docs (`openshift/openshift-docs`, branch `enterprise-4.22`) |
+| The APIServer profile propagates to the components listed in Step 4 | Same docs |
+| Kubelet changes reboot nodes one at a time | Same docs |
+| The MCO does not merge KubeletConfigs for a pool | Same docs |
+| The router minimum applies only to client-facing TLS | `haproxy-config.template` in the 4.22 router image: `SSL_MIN_VERSION` sets only `ssl-default-bind-options` |
+| Identity provider connections ignore the cluster profile | `openshift/oauth-server` and `openshift/library-go` source: outbound IdP and LDAP clients use a default `tls.Config` |
+| AWS API load balancer health checks pass TLS 1.3-only targets | AWS NLB target group health check documentation |
+| Azure and GCP health check TLS 1.3 support | Not documented by the providers: hence `RISK` |
+| A failed cluster read never lets a step run | `scripts/test-lib.sh` (offline) and fault injection: each failed read turns the preflight into FAIL and blocks every step |
+| TLS 1.2 counts as rejected only on a `protocol version` alert | `scripts/test-lib.sh`; checked against a TLS 1.3-only endpoint, an open endpoint, a closed port and an unknown name |
 
 ## Repository layout
 
 ```
-params/params.env       your values (the only file you edit)
-base/                   partial objects: TLS profile field only
-steps/<n>-<surface>/    one kustomization per step, run in order
-scripts/preflight.sh    read-only checks and server-side dry run
-scripts/verify.sh       real handshakes: TLS 1.2 and ML-KEM hybrid
-scripts/test-build.sh   offline render test (CI)
-scripts/check-public-safe.sh   secret and environment-detail scan (CI, pre-commit)
+params/params.env             your values (the only file you edit)
+base/                         partial objects: the TLS profile field only
+steps/<n>-<surface>/          one kustomization per step
+scripts/preflight.sh          read-only checks, step statuses, server-side dry run
+scripts/apply.sh              gated apply: confirm, backup, apply, wait, verify
+scripts/rollback.sh           exact restore from backup
+scripts/verify.sh             real handshakes: TLS 1.2 and ML-KEM hybrid
+scripts/etcd-backup.sh        etcd backup with OpenShift's cluster-backup.sh
+scripts/lib.sh                shared functions
+scripts/test-build.sh         offline render test (CI)
+scripts/test-lib.sh           offline tests of the safety logic (CI)
+scripts/check-public-safe.sh  secret and environment-detail scan (CI, pre-commit)
+docs/BREAK-GLASS.md           recovery when the API is unreachable
+backups/                      written by apply.sh; git-ignored
 ```
+
+The kustomizations also work with plain `oc apply -k steps/<n> --server-side`,
+but then you get no gate, no backup and no wait. Use `apply.sh`.
 
 ## Contributing
 
@@ -318,10 +391,11 @@ names or other details from any environment. Use `example.com` and the
 documentation IP ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`).
 
 ```sh
-git config core.hooksPath .githooks       # scan on every commit
+git config core.hooksPath .githooks                       # scan on every commit
 echo "my-lab-domain.internal" >> .public-safe-denylist   # local only, git-ignored
 scripts/check-public-safe.sh
 scripts/test-build.sh
+scripts/test-lib.sh
 ```
 
 ## License

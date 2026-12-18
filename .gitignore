@@ -7,3 +7,7 @@ pull-secret*
 *.pem
 *.key
 .DS_Store
+
+# Local backups and break-glass notes contain cluster details.
+backups/
+break-glass-step*.txt

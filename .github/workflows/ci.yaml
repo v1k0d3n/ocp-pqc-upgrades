@@ -13,5 +13,7 @@ jobs:
         run: scripts/check-public-safe.sh
       - name: Render every step
         run: KUSTOMIZE="kubectl kustomize" scripts/test-build.sh
+      - name: Library decision logic (offline)
+        run: scripts/test-lib.sh
       - name: Shellcheck
         run: shellcheck scripts/*.sh .githooks/pre-commit
