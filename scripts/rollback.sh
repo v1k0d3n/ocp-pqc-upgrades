@@ -149,7 +149,7 @@ fi
 case $STEP in
   1) say "Router pods redeploy." ;;
   2|3) say "Pools $POOLS roll out again: every node is drained and rebooted, one at a time (single-node: rebooted without a drain; the whole cluster is down meanwhile)." ;;
-  4) say "The control plane rolls out again." ;;
+  4) say "The control plane rolls out again, then every node is drained and rebooted, one at a time (single-node: one reboot)." ;;
 esac
 confirm "rollback step $STEP"
 
@@ -179,7 +179,11 @@ case $STEP in
     wait_until $(( ${WAIT_POOL_MIN:-$(( 60 + 20 * n ))} * 60 )) 30 "pools $POOLS updated" \
       pools_settled $POOLS || die "pool rollout did not complete: oc get mcp" ;;
   4)
-    lim=$(( ${WAIT_CONTROL_PLANE_MIN:-90} * 60 ))
+    # The control plane rolls out, then every pool whose node files follow the
+    # APIServer TLS profile re-renders and reboots one node at a time.
+    m_all=0
+    for p in $(all_pools 2>/dev/null); do m=$(pool_machines "$p" 2>/dev/null) || m=0; m_all=$(( m_all + m )); done
+    lim=$(( ${WAIT_CONTROL_PLANE_MIN:-$(( 90 + 20 * m_all ))} * 60 ))
     wait_until 1200 15 "kube-apiserver observes $BK_PREV_KAS_MIN" kas_observes "$BK_PREV_KAS_MIN" || die "kube-apiserver did not pick up the restored profile"
     wait_until "$lim" 30 "control-plane static pods on the new revision" static_pods_settled "$KAS_REV_BEFORE" || die "control-plane rollout did not complete"
     STABLE_SINCE=0

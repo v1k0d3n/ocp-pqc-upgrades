@@ -59,7 +59,7 @@ node crypto policy, FIPS mode.
 |---|---|
 | 1 | Router pods redeploy. One router replica: short ingress interruption |
 | 2, 3 | Each node in the pool is drained and **rebooted**, one at a time |
-| 4 | Control plane rolls out. Single-node cluster: API unavailable for periods |
+| 4 | Control plane rolls out, then **every node is drained and rebooted**, one at a time per pool. Rolling back Step 4 does the same again |
 
 ---
 
@@ -236,9 +236,15 @@ Same rules as Step 2.
 
 ### Step 4. Control plane
 
-Do Steps 2 and 3 first. The 4.22 API says a kubelet without its own profile
-follows the `APIServer` profile, so Step 4 could otherwise reboot nodes. The
-preflight marks Step 4 `RISK` until Steps 2 and 3 are `DONE` or `SKIP`.
+Step 4 reboots nodes even after Steps 2 and 3. The MCO renders some node
+files from the `APIServer` TLS profile. On 4.22 one is the CRI-O metrics proxy
+static pod (`/etc/kubernetes/manifests/criometricsproxy.yaml`), in every pool.
+When the profile changes, every node is drained and rebooted, one at a time per
+pool. The preflight reads each pool's rendered config and lists every pool and
+file that will change. Plan Step 4 like a node update.
+
+Do Steps 2 and 3 first anyway: a kubelet without its own profile follows the
+`APIServer` profile, so this keeps the kubelet change separate.
 
 1. Run P6 again for API and OAuth clients: CI systems, automation,
    monitoring, and everyone's `oc` and `kubectl`.
@@ -384,6 +390,7 @@ Do not change the RHCOS system crypto policy or FIPS mode as part of this work.
 | Identity provider connections ignore the cluster profile | `openshift/oauth-server` and `openshift/library-go` source: outbound IdP and LDAP clients use a default `tls.Config` |
 | AWS API load balancer health checks pass TLS 1.3-only targets | AWS NLB target group health check documentation |
 | Azure and GCP health check TLS 1.3 support | Not documented by the providers: hence `RISK` |
+| Step 4 reboots every node, even with kubelets pinned | Live 4.22 single-node test: the machine-config daemon logged `files:true` and rebooted. The only changed file was `/etc/kubernetes/manifests/criometricsproxy.yaml` (`--tls-min-version` follows the `APIServer` profile; template `01-<pool>-kubelet`). The MCO kubelet controller also re-renders every kubelet machine config on any `APIServer` change (`kubelet_config_controller.go`, release-4.22) |
 | A failed cluster read never lets a step run | `scripts/test-lib.sh` (offline) and fault injection: each failed read turns the preflight into FAIL and blocks every step |
 | TLS 1.2 counts as rejected only on a `protocol version` alert | `scripts/test-lib.sh`; checked against a TLS 1.3-only endpoint, an open endpoint, a closed port and an unknown name |
 

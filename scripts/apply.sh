@@ -19,7 +19,7 @@
 #   --yes                  do not ask for the typed confirmation
 #
 # Wait limits (minutes), override with environment variables:
-#   WAIT_INGRESS_MIN=30  WAIT_POOL_MIN=<60 + 20 per machine>  WAIT_CONTROL_PLANE_MIN=90
+#   WAIT_INGRESS_MIN=30  WAIT_POOL_MIN=<60 + 20 per machine>  WAIT_CONTROL_PLANE_MIN=<90 + 20 per machine>
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -120,6 +120,7 @@ case $STEP in
   1) say "Router pods for $INGRESS_CONTROLLER_NAME redeploy. Clients of edge and re-encrypt routes need TLS 1.3." ;;
   2|3) say "Pools $POOLS_WITH_MACHINES: every node is drained and rebooted, one at a time (single-node: rebooted without a drain; the whole cluster is down meanwhile)." ;;
   4) say "kube-apiserver, kube-controller-manager, kube-scheduler, openshift-apiserver, OAuth and etcd roll out."
+     say "Then every pool the preflight lists under Step 4 is drained and rebooted, one node at a time (single-node: one reboot)."
      say "Every client of the API and OAuth needs TLS 1.3. On a single-node cluster the API is unavailable for periods." ;;
 esac
 say "Undo: scripts/rollback.sh $STEP   (break-glass: docs/BREAK-GLASS.md)"
@@ -227,7 +228,11 @@ case $STEP in
     wait_until $(( ${WAIT_POOL_MIN:-$(( 60 + 20 * n ))} * 60 )) 30 "pools $POOLS_WITH_MACHINES updated" \
       pools_settled $POOLS_WITH_MACHINES || fail_out "pool rollout" ;;
   4)
-    lim=$(( ${WAIT_CONTROL_PLANE_MIN:-90} * 60 ))
+    # The control plane rolls out, then every pool whose node files follow the
+    # APIServer TLS profile re-renders and reboots one node at a time.
+    m_all=0
+    for p in $(all_pools 2>/dev/null); do m=$(pool_machines "$p" 2>/dev/null) || m=0; m_all=$(( m_all + m )); done
+    lim=$(( ${WAIT_CONTROL_PLANE_MIN:-$(( 90 + 20 * m_all ))} * 60 ))
     wait_until 1200 15 "kube-apiserver observes TLS 1.3" kas_observes VersionTLS13 || fail_out "kube-apiserver did not pick up the profile"
     wait_until "$lim" 30 "control-plane static pods on the new revision" static_pods_settled "$KAS_REV_BEFORE" || fail_out "control-plane rollout"
     STABLE_SINCE=0

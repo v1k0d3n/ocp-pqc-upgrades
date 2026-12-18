@@ -260,25 +260,27 @@ if [[ $TOPO != External ]]; then
   esac
   for s in 2 3; do
     if [[ $(st "$s") != DONE && $(st "$s") != SKIP ]]; then
-      set_status 4 RISK "Step $s is not done: kubelets on pool $(step_pool "$s") follow the APIServer profile when theirs is unset, so Step 4 may reboot those nodes. Do Step $s first."
+      set_status 4 RISK "Step $s is not done: kubelets on pool $(step_pool "$s") follow the APIServer profile when theirs is unset, so Step 4 also changes their TLS. Do Step $s first to keep the changes separate, or accept."
     fi
   done
-  # Any APIServer change makes the MCO regenerate every kubelet machine config
-  # (97/98/99-<pool>-generated-kubelet) from the APIServer TLS profile. A pool
-  # whose winning KubeletConfig pins Modern gets the same kubelet.conf, so the
-  # node sees no file change and does not reboot. Any other pool reboots.
-  info "the MCO re-renders kubelet configs on any APIServer change; only pools without a pinned kubelet profile reboot"
+  # The MCO renders some node files from the APIServer TLS profile (on 4.22:
+  # the CRI-O metrics proxy static pod, and kubelet.conf unless a KubeletConfig
+  # pins it). Step 4 changes them, so each pool listed here is drained and
+  # rebooted, one node at a time. Detected from the rendered configs.
   for p in $POOLS_ALL; do
     n=$(pool_machines "$p") || { rerr "pool $p"; continue; }
     [[ $n -gt 0 ]] || continue
-    ow=$(kubeletconfigs_in_pools "$p") || { rerr "KubeletConfigs of pool $p"; continue; }
-    pinned=0
-    for k in $ow; do
-      kt=$(profile_type_of kubeletconfig "$k") || { rerr "KubeletConfig $k"; continue 2; }
-      [[ $kt == Modern ]] && pinned=1
-    done
-    if [[ $pinned -eq 1 ]]; then pass "pool $p: kubelet profile pinned to Modern, no reboot expected from Step 4"
-    else set_status 4 RISK "pool $p ($n machines) has no kubelet profile of its own: its kubelets follow the APIServer, so Step 4 re-renders and reboots its nodes"; fi
+    f=$(pool_files_below_tls13 "$p") || { rerr "rendered config of pool $p"; continue; }
+    if [[ -z $f ]]; then
+      pass "pool $p: no node file carries a TLS minimum below 1.3, no reboot expected"
+      continue
+    fi
+    f=$(awk '{printf "%s%s", (NR > 1 ? ", " : ""), $1}' <<<"$f")
+    if [[ $TOPO == SingleReplica ]]; then
+      set_status 4 RISK "Step 4 reboots the node (pool $p): these node files follow the APIServer TLS profile and change: $f. The whole cluster is down while it reboots."
+    else
+      set_status 4 RISK "Step 4 drains and reboots the $n machines of pool $p, one at a time: these node files follow the APIServer TLS profile and change: $f.${PDB_ZERO:+ PodDisruptionBudgets that allow 0 disruptions now will stall the drain: $PDB_ZERO}"
+    fi
   done
   IDP=$(oc_read get oauth cluster -o jsonpath='{.spec.identityProviders[*].type}') || rerr "OAuth"
   info "identity providers (${IDP:-none}): not affected; the OAuth server's connections to them do not use the cluster TLS profile"

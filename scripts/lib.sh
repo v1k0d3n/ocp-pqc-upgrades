@@ -123,6 +123,37 @@ ingress_probe_host() { # <ingresscontroller>
 # ---------------------------------------------------------------- pools
 all_pools()     { oc_read get mcp -o jsonpath='{.items[*].metadata.name}'; }
 pool_exists()   { local n; n=$(oc_read get mcp "$1" --ignore-not-found -o name) || return 3; [[ -n $n ]]; }
+# Files in a pool's current rendered config that carry a TLS minimum below
+# 1.3, as "path TLS1x" lines. The MCO renders some node files from the
+# APIServer profile (on 4.22 the CRI-O metrics proxy static pod, and
+# kubelet.conf unless a KubeletConfig pins it). When Step 4 changes that
+# profile these files change, and the node is drained and rebooted.
+# Returns 3 on a read or decode error.
+pool_files_below_tls13() { # $1 pool
+  local r out path comp src body m
+  local re='(tls-min-version(=|%3[Dd])|tlsMinVersion(:|%3[Aa])( |%20)*|minTLSVersion(:|%3[Aa])( |%20)*)VersionTLS1[0-2]'
+  r=$(pool_rendered "$1") || return 3
+  [[ -n $r ]] || return 3
+  out=$(oc_read get mc "$r" -o jsonpath='{range .spec.config.storage.files[*]}{.path}{"|"}{.contents.compression}{"|"}{.contents.source}{"\n"}{end}') || return 3
+  [[ -n $out ]] || return 3
+  while IFS='|' read -r path comp src; do
+    case $src in
+      data:*\;base64,*)
+        if [[ $comp == gzip ]]; then
+          body=$(printf '%s' "${src#*base64,}" | base64 -d 2>/dev/null | gunzip 2>/dev/null) || return 3
+        else
+          body=$(printf '%s' "${src#*base64,}" | base64 -d 2>/dev/null) || return 3
+        fi
+        m=$(printf '%s' "$body" | grep -o -E "$re" | head -1) ;;
+      # URL-encoded (data:, or data:<type>,): the version token needs no decoding
+      data:*) m=$(printf '%s' "$src" | grep -o -E "$re" | head -1) ;;
+      *) continue ;;
+    esac
+    [[ -n $m ]] && printf '%s TLS%s\n' "$path" "${m##*VersionTLS}"
+  done <<<"$out"
+  return 0
+}
+
 # The KubeletConfig in base/kubelet selects its pool by this label. The MCO
 # sets it on the built-in master and worker pools only; a custom pool has it
 # only if its creator added it.

@@ -77,6 +77,23 @@ expect_rc  "pool_has_selector_label: worker is not worker-hp"    1 pool_has_sele
 oc() { return 1; }
 expect_rc  "pool_has_selector_label: read failure returns 3"     3 pool_has_selector_label infra
 
+# ------------------------------------------------------------ pool_files_below_tls13
+MCFILES=""
+oc() { case "$*" in *spec.configuration.name*) echo rendered-x ;; "get mc rendered-x"*) printf '%s\n' "$MCFILES" ;; *) return 1 ;; esac; }
+MCFILES='/etc/kubernetes/manifests/criometricsproxy.yaml||data:,args%3A%0A%20%20-%20--tls-min-version%3DVersionTLS12%0A
+/etc/kubernetes/kubelet.conf||data:text/plain;charset=utf-8;base64,a2luZDogS3ViZWxldENvbmZpZ3VyYXRpb24KdGxzTWluVmVyc2lvbjogVmVyc2lvblRMUzEyCg==
+/etc/x||data:,hello%0A'
+expect_out "files below 1.3: URL-encoded and base64 found" "$(printf '/etc/kubernetes/manifests/criometricsproxy.yaml TLS12\n/etc/kubernetes/kubelet.conf TLS12')" pool_files_below_tls13 master
+MCFILES='/etc/kubernetes/manifests/criometricsproxy.yaml||data:,args%3A%0A%20%20-%20--tls-min-version%3DVersionTLS13%0A
+/etc/kubernetes/kubelet.conf||data:text/plain;charset=utf-8;base64,a2luZDogS3ViZWxldENvbmZpZ3VyYXRpb24KdGxzTWluVmVyc2lvbjogVmVyc2lvblRMUzEzCg=='
+expect_out "files below 1.3: none after Modern"           "" pool_files_below_tls13 master
+MCFILES='/etc/y||data:text/plain,minTLSVersion%3A%20VersionTLS11%0A'
+expect_out "files below 1.3: data:<type>, URL-encoded"    "/etc/y TLS11" pool_files_below_tls13 master
+MCFILES=''
+expect_rc  "files below 1.3: empty rendered config is an error" 3 pool_files_below_tls13 master
+oc() { return 1; }
+expect_rc  "files below 1.3: read failure returns 3"      3 pool_files_below_tls13 master
+
 # ------------------------------------------------------------ pool_node
 oc() { printf 'n1 rendered-worker-hp-0a1b2c\nn2 rendered-worker-9f8e7d\nn3 rendered-master-123abc\n'; }
 expect_out "pool_node: worker is not worker-hp"            "node/n2" pool_node worker
