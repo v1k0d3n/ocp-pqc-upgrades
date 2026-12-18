@@ -123,6 +123,14 @@ ingress_probe_host() { # <ingresscontroller>
 # ---------------------------------------------------------------- pools
 all_pools()     { oc_read get mcp -o jsonpath='{.items[*].metadata.name}'; }
 pool_exists()   { local n; n=$(oc_read get mcp "$1" --ignore-not-found -o name) || return 3; [[ -n $n ]]; }
+# The KubeletConfig in base/kubelet selects its pool by this label. The MCO
+# sets it on the built-in master and worker pools only; a custom pool has it
+# only if its creator added it.
+pool_has_selector_label() { # $1 pool: 0 yes, 1 no, 3 read error
+  local l
+  l=$(oc_read get mcp "$1" -o jsonpath='{.metadata.labels}') || return 3
+  [[ $l == *"\"pools.operator.machineconfiguration.openshift.io/$1\":"* ]]
+}
 pool_paused()   { oc_read get mcp "$1" -o jsonpath='{.spec.paused}'; }
 pool_rendered() { oc_read get mcp "$1" -o jsonpath='{.spec.configuration.name}'; }
 pool_sources()  { oc_read get mcp "$1" -o jsonpath='{range .spec.configuration.source[*]}{.name}{"\n"}{end}'; }

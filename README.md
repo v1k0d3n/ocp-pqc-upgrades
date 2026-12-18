@@ -82,6 +82,20 @@ Edit `params/params.env`. The defaults fit a standard install.
 | `WORKER_POOL` | `worker` | Your compute MachineConfigPool |
 | `CONTROL_PLANE_POOL` | `master` | Your control-plane MachineConfigPool |
 
+Custom pools:
+
+- Pools that inherit from `worker` (the usual `infra`, `gpu` and similar
+  pools) receive Step 2 too. The preflight lists every affected pool.
+- To run a kubelet step on one custom pool alone, set `WORKER_POOL` to it.
+  To harden another IngressController (sharding), set
+  `INGRESS_CONTROLLER_NAME` and run Step 1 again.
+- A KubeletConfig from this repository selects its pool by the label
+  `pools.operator.machineconfiguration.openshift.io/<pool>`. The MCO sets it
+  only on `master` and `worker`. The preflight blocks a custom pool without
+  it and prints the `oc label` command to add it (labeling causes no rollout).
+- Hosted control planes (HyperShift): the preflight blocks Steps 2-4. Set the
+  profile on the `HostedCluster` and in the `NodePool` configuration instead.
+
 ### P3. Log in
 
 Use a `cluster-admin` login. Keep the installer's `auth/kubeconfig` ready as a

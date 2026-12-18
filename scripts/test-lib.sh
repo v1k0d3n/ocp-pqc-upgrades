@@ -67,6 +67,16 @@ expect_out "ingress_probe_host: none (passthrough and plain HTTP only)" "" ingre
 oc() { return 1; }
 expect_rc  "ingress_probe_host: read failure returns 3"          3 ingress_probe_host default
 
+# ------------------------------------------------------------ pool selector label
+oc() { echo '{"machineconfiguration.openshift.io/mco-built-in":"","pools.operator.machineconfiguration.openshift.io/worker":""}'; }
+expect_rc  "pool_has_selector_label: built-in worker"            0 pool_has_selector_label worker
+oc() { echo '{"machineconfiguration.openshift.io/role":"infra"}'; }
+expect_rc  "pool_has_selector_label: custom pool without it"     1 pool_has_selector_label infra
+oc() { echo '{"pools.operator.machineconfiguration.openshift.io/worker-hp":""}'; }
+expect_rc  "pool_has_selector_label: worker is not worker-hp"    1 pool_has_selector_label worker
+oc() { return 1; }
+expect_rc  "pool_has_selector_label: read failure returns 3"     3 pool_has_selector_label infra
+
 # ------------------------------------------------------------ pool_node
 oc() { printf 'n1 rendered-worker-hp-0a1b2c\nn2 rendered-worker-9f8e7d\nn3 rendered-master-123abc\n'; }
 expect_out "pool_node: worker is not worker-hp"            "node/n2" pool_node worker

@@ -178,6 +178,10 @@ for s in 2 3; do
   fi
   paused=$(pool_paused "$pool") || { rerr "pool $pool"; continue; }
   [[ $paused == true ]] && set_status "$s" BLOCK "pool $pool is paused: the change would not roll out"
+  pool_has_selector_label "$pool"; rc=$?
+  [[ $rc -eq 3 ]] && { rerr "labels of pool $pool"; continue; }
+  NOLABEL=""
+  [[ $rc -ne 0 ]] && NOLABEL="MachineConfigPool $pool lacks the label pools.operator.machineconfiguration.openshift.io/$pool, so a KubeletConfig from this repository would select no pool. Add it (no rollout), then rerun the preflight: oc label mcp $pool pools.operator.machineconfiguration.openshift.io/$pool="
 
   # shellcheck disable=SC2086
   owners=$(kubeletconfigs_in_pools $affected | tr '\n' ' ') || { rerr "KubeletConfig machine configs"; continue; }
@@ -194,6 +198,8 @@ for s in 2 3; do
       set_status "$s" BLOCK "KubeletConfig $ours and also $others affect $affected: which one wins is unclear. Resolve manually (README: Existing KubeletConfig)."
     elif [[ $ours_t == Modern ]] && word_in "$ours" "$owners"; then
       set_status "$s" DONE "KubeletConfig $ours is Modern and rendered into $affected"
+    elif [[ -n $NOLABEL ]]; then
+      set_status "$s" BLOCK "$NOLABEL"
     elif [[ $ours_t == Modern ]]; then
       set_status "$s" BLOCK "KubeletConfig $ours exists but is not rendered into pool $pool: check oc get kubeletconfig $ours -o yaml"
     else
@@ -204,6 +210,7 @@ for s in 2 3; do
     set_status "$s" SKIP "no machines in: $affected"
   elif [[ $# -eq 0 ]]; then
     [[ $KC_TOTAL -ge 10 ]] && set_status "$s" BLOCK "10 KubeletConfigs exist: the MCO creates no machine config for an 11th"
+    [[ -n $NOLABEL ]] && set_status "$s" BLOCK "$NOLABEL"
     eval "POOLS$s=\"\$affected\""
     info "will create KubeletConfig $ours"
   elif [[ $# -eq 1 ]]; then
@@ -211,7 +218,7 @@ for s in 2 3; do
     kpools=$(pools_of_kubeletconfig "$k" | tr '\n' ' ') || { rerr "pools of KubeletConfig $k"; continue; }
     kt=$(profile_type_of kubeletconfig "$k") || { rerr "KubeletConfig $k"; continue; }
     if ! word_in "$pool" "$kpools"; then
-      set_status "$s" BLOCK "pool(s) $kpools have their own KubeletConfig $k; a KubeletConfig for $pool may override it. Resolve manually (README: Existing KubeletConfig)."
+      set_status "$s" BLOCK "pool(s) $kpools have their own KubeletConfig $k and also inherit pool $pool. A pool applies only one kubelet machine config (the last by name), so a KubeletConfig for $pool could replace the settings of $k there. Resolve manually (README: Existing KubeletConfig)."
     elif [[ $kt == Modern ]]; then
       set_status "$s" DONE "existing KubeletConfig $k is Modern and is the only one on $affected"
     else
