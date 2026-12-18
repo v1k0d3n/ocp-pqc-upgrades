@@ -244,11 +244,8 @@ CPN=$(control_plane_node) || CPN=""
 [[ -n $CPN ]] || { say "  FAIL  no control-plane node to test from"; OK=0; }
 targets=""
 case $STEP in
-  1) if [[ $INGRESS_CONTROLLER_NAME == default ]]; then
-       host=$(route_host openshift-ingress-canary canary 2>/dev/null) || host=""
-       [[ -z $host ]] && { host=$(route_host openshift-console console 2>/dev/null) || host=""; }
-       targets=${host:+"$host:443"}
-     fi ;;
+  1) host=$(ingress_probe_host "$INGRESS_CONTROLLER_NAME" 2>/dev/null) || host=""
+     targets=${host:+"$host:443"} ;;
   2|3) for p in $POOLS_WITH_MACHINES; do
          nd=$(pool_node "$p") || nd=""
          if [[ -n $nd ]]; then ip=$(node_ip "$nd") || ip=""; [[ -n $ip ]] && targets+="$ip:10250 "; fi

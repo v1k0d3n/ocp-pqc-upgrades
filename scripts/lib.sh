@@ -100,6 +100,26 @@ route_host() { # <namespace> <name>
   echo "$h"
 }
 
+# A host whose TLS this IngressController terminates: an admitted edge or
+# re-encrypt route (the console route first). Passthrough routes are skipped:
+# their TLS belongs to the workload (on 4.22 the ingress canary is one).
+# Empty if there is none.
+ingress_probe_host() { # <ingresscontroller>
+  local out
+  out=$(oc_read get route -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.tls.termination}{" "}{range .status.ingress[*]}{.routerName}={.host}={.conditions[?(@.type=="Admitted")].status}{" "}{end}{"\n"}{end}') || return 3
+  awk -v ic="$1" '
+    $2 == "edge" || $2 == "reencrypt" {
+      for (i = 3; i <= NF; i++) {
+        n = split($i, a, "=")
+        if (n == 3 && a[1] == ic && a[3] == "True" && a[2] != "") {
+          if ($1 == "openshift-console/console") { print a[2]; found = 1; exit }
+          if (first == "") first = a[2]
+        }
+      }
+    }
+    END { if (!found && first != "") print first }' <<<"$out"
+}
+
 # ---------------------------------------------------------------- pools
 all_pools()     { oc_read get mcp -o jsonpath='{.items[*].metadata.name}'; }
 pool_exists()   { local n; n=$(oc_read get mcp "$1" --ignore-not-found -o name) || return 3; [[ -n $n ]]; }

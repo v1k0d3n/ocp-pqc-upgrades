@@ -22,8 +22,7 @@ NODE=$(control_plane_node) || die "could not read nodes"
 
 API=$(oc_read get infrastructure cluster -o jsonpath='{.status.apiServerInternalURI}') || die "could not read infrastructure"
 API=${API#https://}
-INGRESS_HOST=$(route_host openshift-ingress-canary canary) || INGRESS_HOST=""
-[[ -z $INGRESS_HOST ]] && { INGRESS_HOST=$(route_host openshift-console console) || INGRESS_HOST=""; }
+INGRESS_HOST=$(ingress_probe_host "$INGRESS_CONTROLLER_NAME") || INGRESS_HOST=""
 OAUTH_HOST=$(route_host openshift-authentication oauth-openshift) || OAUTH_HOST=""
 
 # name=address=step

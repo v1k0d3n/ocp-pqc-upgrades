@@ -122,6 +122,10 @@ if [[ -z $(st 1 | grep BLOCK) ]]; then
     info "$(grep -c '^passthrough$' <<<"$RT") passthrough routes: not changed (the workload terminates TLS)"
   else rerr "routes"; fi
   info "re-encrypt backends: not changed (the router minimum applies to client-facing TLS only)"
+  if PH=$(ingress_probe_host "$INGRESS_CONTROLLER_NAME"); then
+    if [[ -n $PH ]]; then info "TLS check after the change uses route host $PH (edge/re-encrypt)"
+    else info "no admitted edge or re-encrypt route on $INGRESS_CONTROLLER_NAME: no route to check after the change"; fi
+  else rerr "routes"; fi
   NIC=$(oc_read get ingresscontroller -n openshift-ingress-operator -o name) || rerr "IngressControllers"
   [[ $(grep -c . <<<"$NIC") -gt 1 ]] && info "$(grep -c . <<<"$NIC") IngressControllers exist; this step changes only $INGRESS_CONTROLLER_NAME"
 fi

@@ -53,6 +53,20 @@ expect_out "route_host: spec.host first"                   "a.apps.example.com" 
 oc() { return 1; }
 expect_rc  "route_host: read failure returns 3"            3 route_host ns a
 
+# ------------------------------------------------------------ ingress_probe_host
+ROUTES=""
+oc() { printf '%b' "$ROUTES"; }
+ROUTES='openshift-ingress-canary/canary passthrough default=canary.apps.example.com=True \nopenshift-console/console reencrypt default=console.apps.example.com=True \napp/a edge default=a.apps.example.com=True \n'
+expect_out "ingress_probe_host: console preferred, canary (passthrough) skipped" "console.apps.example.com" ingress_probe_host default
+ROUTES='openshift-ingress-canary/canary passthrough default=canary.apps.example.com=True \napp/b edge default=b.apps.example.com=False \napp/a edge default=a.apps.example.com=True \n'
+expect_out "ingress_probe_host: only admitted edge/re-encrypt"   "a.apps.example.com" ingress_probe_host default
+ROUTES='app/a edge default=a.apps.example.com=True sharded=a.shard.example.com=True \n'
+expect_out "ingress_probe_host: host of the named IngressController" "a.shard.example.com" ingress_probe_host sharded
+ROUTES='openshift-ingress-canary/canary passthrough default=canary.apps.example.com=True \napp/c  default=c.apps.example.com=True \n'
+expect_out "ingress_probe_host: none (passthrough and plain HTTP only)" "" ingress_probe_host default
+oc() { return 1; }
+expect_rc  "ingress_probe_host: read failure returns 3"          3 ingress_probe_host default
+
 # ------------------------------------------------------------ pool_node
 oc() { printf 'n1 rendered-worker-hp-0a1b2c\nn2 rendered-worker-9f8e7d\nn3 rendered-master-123abc\n'; }
 expect_out "pool_node: worker is not worker-hp"            "node/n2" pool_node worker
