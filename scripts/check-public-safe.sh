@@ -20,7 +20,10 @@ check() { # $1 = label, $2 = extended regex, $3 = allowlist regex (optional)
   local hits
   # shellcheck disable=SC2086
   hits=$(echo "$FILES" | xargs -r grep -n -I -E -i -H -- "$2" 2>/dev/null)
-  [[ -n ${3:-} && -n $hits ]] && hits=$(echo "$hits" | grep -v -E -i -- "$3")
+  # Remove only the allowed text, then keep the line if the pattern still
+  # matches: an allowed value never hides a real one on the same line.
+  [[ -n ${3:-} && -n $hits ]] && hits=$(echo "$hits" | ALLOW="$3" PAT="$2" perl -ne \
+    'my ($t) = /^[^:]*:[0-9]+:(.*)$/s or next; $t =~ s/$ENV{ALLOW}/ /gi; print if $t =~ /$ENV{PAT}/i')
   if [[ -n $hits ]]; then
     echo "== $1"; echo "$hits"; FOUND=1
   fi
@@ -35,7 +38,7 @@ check "cloud/API key"      '(AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{30,}|github_pat_[A
 check "email address"      '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
                            '@example\.(com|org|net)'
 check "IPv4 address"       '(^|[^0-9.])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9.]|$)' \
-                           '(^|[^0-9.])(0\.0\.0\.0|127\.0\.0\.1|192\.0\.2\.[0-9]+|198\.51\.100\.[0-9]+|203\.0\.113\.[0-9]+)([^0-9.]|$)'
+                           '(^|[^0-9.])(0\.0\.0\.0|127\.0\.0\.1|192\.0\.2\.[0-9]+|198\.51\.100\.[0-9]+|203\.0\.113\.[0-9]+)([^0-9.]|$)|Sections? [0-9]+(\.[0-9]+)+'
 check "cluster hostname"   '(api|api-int|oauth-openshift|console-openshift-console)\.[a-z0-9-]+\.[a-z0-9.-]+|\.apps\.[a-z0-9-]+\.[a-z]{2,}' \
                            'example\.(com|org|net)'
 
